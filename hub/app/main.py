@@ -360,7 +360,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not run:
             raise HTTPException(status_code=404, detail="Run not found")
         ws = safe_resolve_under(cfg.allowed_roots, Path(run["workspace"]))
-        hint = f"{run.get('prompt', '')}\n{run.get('summary', '')}"
+        output_excerpt = str(run.get("output") or "").strip()[:2200]
+        hint_parts = [str(run.get("prompt") or "").strip()[:300]]
+        if output_excerpt:
+            hint_parts.append(output_excerpt)
+        elif run.get("summary"):
+            hint_parts.append(str(run.get("summary") or "").strip()[:300])
+        hint = "\n\n".join(p for p in hint_parts if p)
         try:
             return await draft_commit_message(cfg, ws, context_hint=hint)
         except ValueError as exc:

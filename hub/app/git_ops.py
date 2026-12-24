@@ -121,19 +121,32 @@ async def draft_commit_message(settings: Settings, ws: Path, context_hint: str =
 
     fallback = _heuristic_commit_message(ws, state["files"], context_hint)
     stat_res = _run_git(ws, ["diff", "--stat", "HEAD"], timeout=5.0)
-    stat_text = stat_res.stdout.strip()[:900]
+    stat_text = stat_res.stdout.strip()[:1000]
+    patch_excerpt = ""
+    if not context_hint.strip() or len(context_hint.strip()) < 160:
+        patch_res = _run_git(ws, ["diff", "HEAD"], timeout=5.0)
+        patch_excerpt = patch_res.stdout.strip()[:1400]
+
     prompt = (
-        "Reply with ONLY one concise lowercase Conventional Commit subject line (max 64 chars).\n"
-        "Prefixes: feat:, fix:, chore:, refactor:, docs:, test:.\n"
-        "No quotes, no backticks, no trailing period, no explanation.\n\n"
+        "Write ONLY one concise lowercase Conventional Commit subject line (max 72 chars).\n"
+        "Format: <type>: <specific item a>, <item b>, <item c>\n"
+        "Types: feat, fix, refactor, chore, docs, test, perf.\n"
+        "Rules:\n"
+        "- Name the actual concrete features, views, or bugs changed (short 1-3 word phrases, comma-separated).\n"
+        "- NEVER write vague fillers like 'upgrade X with all features', 'planned changes', 'implement plan', 'update app', or 'various improvements'.\n"
+        "- Good example: feat: auth middleware, rate limiting, health endpoint\n"
+        "- Good example: fix: retry timeout on upload, null check in parser\n"
+        "- No quotes, no backticks, no trailing period, no explanation.\n\n"
         f"Repo: {ws.name}\n"
         f"Files ({state['changed_count']}):\n"
-        + "\n".join(state["files"][:25])
+        + "\n".join(state["files"][:30])
     )
     if stat_text:
-        prompt += f"\n\nStat:\n{stat_text}"
+        prompt += f"\n\nDiff stat:\n{stat_text}"
     if context_hint.strip():
-        prompt += f"\n\nTask: {context_hint.strip()[:350]}"
+        prompt += f"\n\nRun details:\n{context_hint.strip()[:2200]}"
+    if patch_excerpt:
+        prompt += f"\n\nDiff excerpt:\n{patch_excerpt}"
 
     source = "fallback"
     message = fallback
