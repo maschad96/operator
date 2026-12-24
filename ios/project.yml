@@ -1,0 +1,119 @@
+name: Operator
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "18.0"
+  developmentLanguage: en
+  xcodeVersion: "27.3"
+settings:
+  base:
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Operator:
+    type: application
+    platform: iOS
+    sources:
+      - path: Operator
+      - path: Shared
+    info:
+      path: Operator/Info.plist
+      properties:
+        CFBundleDisplayName: Operator
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleURLName: com.example.operator.deeplink
+            CFBundleURLSchemes:
+              - operator
+        LSApplicationQueriesSchemes:
+          - tailscale
+        LSRequiresIPhoneOS: true
+        NSMicrophoneUsageDescription: Operator uses the microphone for instant voice commands and dictation to your Mac AI hub.
+        NSSpeechRecognitionUsageDescription: Operator transcribes your voice commands into prompts for your Mac AI hub.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities:
+          - arm64
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    entitlements:
+      path: Operator/Operator.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.operator
+        PRODUCT_NAME: Operator
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: Operator/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        ENABLE_PREVIEWS: false
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: false
+    dependencies:
+      - target: OperatorShare
+        embed: true
+      - target: OperatorWidget
+        embed: true
+
+  OperatorShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: OperatorShare
+      - path: Shared
+    info:
+      path: OperatorShare/Info.plist
+      properties:
+        CFBundleDisplayName: Operator
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+    entitlements:
+      path: OperatorShare/OperatorShare.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.operator.share
+        PRODUCT_NAME: OperatorShare
+        INFOPLIST_FILE: OperatorShare/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        SKIP_INSTALL: true
+        APPLICATION_EXTENSION_API_ONLY: true
+
+  OperatorWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: OperatorWidget
+      - path: Shared
+    info:
+      path: OperatorWidget/Info.plist
+      properties:
+        CFBundleDisplayName: Operator
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: OperatorWidget/OperatorWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.operator.widget
+        PRODUCT_NAME: OperatorWidget
+        INFOPLIST_FILE: OperatorWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        SKIP_INSTALL: true
+        APPLICATION_EXTENSION_API_ONLY: true

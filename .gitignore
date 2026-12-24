@@ -1,0 +1,46 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python / Hub runtime & secrets
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+data/
+scratch/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+token
+gemini.env
+
+# iOS / Xcode generated & provisioning
+ios/build/
+ios/DerivedData/
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/Operator/Info.plist
+ios/OperatorShare/Info.plist
+ios/OperatorWidget/Info.plist
+*.xcuserdata
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.ips
+pairing.json
+project.local.yml
