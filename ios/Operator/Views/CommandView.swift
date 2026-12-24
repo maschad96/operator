@@ -23,6 +23,10 @@ struct CommandView: View {
                 if store.mode == .brain {
                     playbookStrip
                         .padding(.bottom, 8)
+                } else {
+                    agentContextStrip
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
                 }
 
                 Divider().overlay(OpTheme.hairline)
@@ -294,33 +298,6 @@ struct CommandView: View {
             } else {
                 HStack(spacing: 6) {
                     effortMenuPill
-                    Button {
-                        store.showProjectExplorer = true
-                        Haptics.tap()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(OpTheme.amber)
-                            Text("\(store.selectedAgent.uppercased()) · \(store.selectedWorkspaceLabel)")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                            Text(store.agentExecutionMode == "execute" ? "EXEC" : "PLAN")
-                                .font(.system(size: 9, weight: .black, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(
-                                    (store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.22),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky)
-                        }
-                        .foregroundStyle(OpTheme.ink)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                        .background(OpTheme.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
-                    }
                     Menu {
                         Picker("Agent", selection: $store.selectedAgent) {
                             ForEach(store.availableAgents, id: \.self) { a in
@@ -333,15 +310,57 @@ struct CommandView: View {
                             Label("Execute (Edit & Run)", systemImage: "bolt.fill").tag("execute")
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(OpTheme.muted)
-                            .frame(width: 28, height: 28)
-                            .background(OpTheme.surface, in: Circle())
-                            .overlay(Circle().strokeBorder(OpTheme.hairline, lineWidth: 1))
+                        HStack(spacing: 4) {
+                            Text(store.selectedAgent.uppercased())
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(OpTheme.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(OpTheme.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
                     }
                 }
             }
+        }
+    }
+
+    private var agentContextStrip: some View {
+        Button {
+            store.showProjectExplorer = true
+            Haptics.tap()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(OpTheme.amber)
+                Text(store.selectedWorkspaceLabel)
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(OpTheme.ink)
+                    .lineLimit(1)
+                Spacer()
+                Text(store.agentExecutionMode == "execute" ? "EXEC" : "PLAN")
+                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        (store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.22),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(OpTheme.muted.opacity(0.7))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(OpTheme.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
         }
     }
 
@@ -366,6 +385,8 @@ struct CommandView: View {
         } label: {
             Text(lvl.shortLabel)
                 .font(.system(size: 10, weight: .black, design: .monospaced))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(tint)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)

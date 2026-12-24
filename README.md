@@ -1,73 +1,381 @@
-# Operator
+<p align="center">
+  <img src="docs/images/header.jpg" alt="Operator — Private iPhone command center for local Mac AI models and coding agents" width="100%" />
+</p>
 
-A private, Tailscale-backed mobile command center connecting an iPhone app (`ios/`) to a self-hosted FastAPI hub (`hub/`) running on your Mac.
+<h1 align="center">Operator</h1>
 
-- **Local Brain Streaming**: Stream responses from TensorFold or Ollama with reasoning-effort controls, vision/screenshot analysis, URL distillation (SSRF-guarded), and an optional Markdown/Obsidian notes vault.
-- **Coding Agents & Chat History**: Run headless **Codex**, **Claude Code**, **Antigravity (`agy`)**, or **Gemini CLI** sessions from your phone with multi-turn history, live `PLAN` ↔ `EXEC` mode switching, effort controls (`low`, `medium`, `high`, `xhigh`, `persistent`), and per-turn plan execution.
-- **Visual Artifact Lightbox**: Automatic capture and authenticated serving of workspace screenshots created during runs, with native pinch-zoom/pan preview on iPhone.
-- **Project Explorer & Git Workflows**: Tree explorer across configurable workspace roots, `+ New Project` scaffolding (`git init -b main` + optional GitHub repo via `gh`), GitHub shortcut icon, and 1-tap Conventional Commit auto-drafting.
-- **Usage Limits & Voice**: Live **Gemini** and **Codex** quota bars in Pulse, plus Action Button voice dictation (`Ask Operator (Voice)`), Share Sheet extension, and Home/Lock Screen widgets.
+<p align="center">
+  <strong>Turn your iPhone into a private, zero-cloud command center for local Mac LLMs, headless coding agents, and your entire repo workspace — over Tailscale.</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/iOS-18%2B%20SwiftUI-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS 18+ SwiftUI" />
+  <img src="https://img.shields.io/badge/Hub-FastAPI%20%2B%20Python%203.11%2B-111827?style=flat-square&logo=fastapi&logoColor=34D399" alt="FastAPI Python 3.11+" />
+  <img src="https://img.shields.io/badge/Network-Tailscale%20Private%20HTTPS-111827?style=flat-square&logo=tailscale&logoColor=white" alt="Tailscale Private HTTPS" />
+  <img src="https://img.shields.io/badge/Agents-Codex%20%7C%20Claude%20%7C%20AGY%20%7C%20Gemini-F59E0B?style=flat-square" alt="Supported Agents" />
+</p>
+
+---
+
+## Screenshots
+
+Every screenshot below is captured directly from the open-source SwiftUI app running in the iOS Simulator against sample data.
+
+<table>
+  <tr>
+    <th width="33%">Command · Local Brain</th>
+    <th width="33%">Command · Agent Dispatch</th>
+    <th width="33%">Runs & Saved Threads</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/command.png" alt="Operator Command Brain mode" width="260" /></td>
+    <td align="center"><img src="docs/images/agent.png" alt="Operator Agent dispatch mode" width="260" /></td>
+    <td align="center"><img src="docs/images/runs.png" alt="Operator Runs and Threads list" width="260" /></td>
+  </tr>
+  <tr>
+    <td><sub>1-tap model switcher (TensorFold &amp; Ollama), reasoning effort control, optional Vault RAG toggle, 6 playbooks, clipboard/photo attach, and voice dictation.</sub></td>
+    <td><sub>Headless <strong>Codex</strong>, <strong>Claude Code</strong>, <strong>Antigravity</strong>, or <strong>Gemini CLI</strong> runs with <code>PLAN</code> / <code>EXEC</code> modes, effort tiers up to <code>PERSIST</code>, and workspace picker.</sub></td>
+    <td><sub>Grouped multi-turn agent chats with live status badges, screenshot counts, and saved Brain threads synced in SQLite WAL.</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="33%">Multi-Turn Chat &amp; Artifacts</th>
+    <th width="33%">Pulse &amp; Live Usage Limits</th>
+    <th width="33%">Project Tree Explorer</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/run-detail.png" alt="Operator multi-turn agent chat with screenshot artifacts and commit button" width="260" /></td>
+    <td align="center"><img src="docs/images/pulse.png" alt="Operator Pulse telemetry and live Gemini and Codex usage limits" width="260" /></td>
+    <td align="center"><img src="docs/images/projects.png" alt="Operator project tree explorer" width="260" /></td>
+  </tr>
+  <tr>
+    <td><sub>Resume native agent sessions, flip <code>PLAN</code> ↔ <code>EXEC</code> mid-thread, open repo on GitHub, auto-draft Conventional Commits, and pinch-zoom/pan captured screenshots.</sub></td>
+    <td><sub>Host RAM/disk/load/uptime, quick actions, live <strong>Gemini</strong> (AGY) &amp; <strong>Codex</strong> quota bars with reset countdowns, and service health probes.</sub></td>
+    <td><sub>Fast concurrent repo scanner across configurable roots with branch/dirty badges, filter toggles, and <code>+ New Project</code> scaffolding via <code>gh</code>.</sub></td>
+  </tr>
+</table>
+
+---
+
+## Why Operator?
+
+- **Local-first, zero public exposure:** The FastAPI hub binds strictly to `127.0.0.1:8787` and is exposed solely inside your private tailnet via `tailscale serve`. Works from anywhere on cellular as long as your Mac stays awake.
+- **Full agent power in your pocket:** Switch between **Codex**, **Claude Code**, **Antigravity (`agy`)**, and **Gemini CLI** with multi-turn session resume, per-turn plan execution (`reference_run_id`), and reasoning effort controls (`low`, `medium`, `high`, `xhigh`, `persistent`).
+- **Kernel-enforced `PLAN` mode with live network:** Codex `plan` runs use an inline read-only permission profile with outbound network enabled (`permissions.plan_net`), so agents can check live GitHub (`git ls-remote`, `gh api`) and docs while filesystem writes stay blocked by the sandbox.
+- **Visual proof after every UI run:** Any `.png`, `.jpg`, `.jpeg`, or `.webp` created or referenced during a run is automatically captured, served through an authenticated endpoint, and viewable in a native `UIScrollView` pinch-zoom/pan/swipe lightbox.
+- **Ship from your thumb:** 1-tap `Commit (N)` auto-drafts lowercase Conventional Commits using a fast non-thinking local Ollama model (`qwen3.5:9b`, falling back gracefully if unavailable) and optionally pushes upstream.
+- **One-press Action Button & Extensions:** Includes `Ask Operator (Voice)` (`AppIntents`), a **Share Sheet extension** (send URLs, text, or screenshots straight to the Hub), and **Home/Lock Screen widgets**.
+- **Built-in guardrails:** Read-only `PhotosPicker` access (no media library deletion APIs anywhere), safety preamble injected on every agent run, constant-time bearer auth, sliding-window rate limits, path confinement, and SSRF-guarded URL previews.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph iPhone["iPhone (iOS 18+ · SwiftUI)"]
+        App["Operator App<br/>(Command · Runs · Pulse)"]
+        Ext["Share Extension<br/>Widget · Action Button"]
+    end
+
+    TS["Tailscale Serve<br/>Private HTTPS :8787<br/>(tailnet-only)"]
+
+    subgraph Mac["Your Mac (Operator Hub · 127.0.0.1:8787)"]
+        API["FastAPI + Uvicorn<br/>Bearer Auth · Rate Limits"]
+        DB[("SQLite WAL<br/>threads · runs · events")]
+        LLM["TensorFold (:8080)<br/>Ollama (:11434)"]
+        Agents["CLI Agents<br/>codex · claude · agy · gemini"]
+        Vault["Optional Markdown Vault<br/>(OPERATOR_VAULT_PATH)"]
+        Git["Project Scanner &<br/>Git / gh Scaffolding"]
+        Usage["Usage Collector<br/>agy usage · ~/.codex/sessions"]
+    end
+
+    App & Ext -->|"HTTPS + Bearer Token"| TS --> API
+    API --> DB
+    API -->|"SSE /v1/chat/completions & /api/chat"| LLM
+    API -->|"Subprocess + JSONL Stream"| Agents
+    API --> Vault
+    API --> Git
+    API --> Usage
+```
+
+---
 
 ## Repository Layout
 
 ```text
-operator-oss/
-├── hub/   # FastAPI + SQLite WAL backend (runs on macOS, exposed over Tailscale Serve)
-└── ios/   # SwiftUI iOS 18+ app, Share Extension, and Widget (XcodeGen project.yml)
+operator/
+├── docs/images/       # Header banner and Simulator screenshots
+├── hub/               # FastAPI + SQLite WAL backend (runs on macOS)
+│   ├── app/
+│   │   ├── main.py        # REST & SSE routes, auth, security headers
+│   │   ├── config.py      # Env-driven Settings & token bootstrap
+│   │   ├── agents.py      # Headless runner, session resume, plan_net, artifact capture
+│   │   ├── brain.py       # Playbooks, TensorFold/Ollama SSE streaming, <think> stripping
+│   │   ├── git_ops.py     # Remote URL normalization, Conventional Commit auto-draft & commit
+│   │   ├── projects.py    # Concurrent workspace scanner & + New Project scaffolding
+│   │   ├── usage.py       # Live Gemini (agy) & Codex rate-limit usage aggregator
+│   │   ├── vault.py       # Optional ranked Markdown/Obsidian search & Inbox/ capture
+│   │   ├── system.py      # Host metrics, service probes, CLI binary discovery
+│   │   ├── security.py    # Constant-time auth, rate limiter, path confinement, SSRF guard
+│   │   └── db.py          # SQLite WAL persistence & idempotent migrations
+│   ├── tests/test_hub.py  # Pytest suite (auth, SSRF, agents, git, artifacts, usage)
+│   ├── .env.example
+│   ├── Dockerfile
+│   └── pyproject.toml
+├── ios/               # SwiftUI iOS 18+ app, Share Extension & Widget
+│   ├── project.yml        # XcodeGen spec (Info.plist keys embedded cleanly)
+│   ├── Shared/            # OperatorConfig (Keychain), Models, HubClient (byte-level SSE), Theme
+│   ├── Operator/          # AppIntents, SpeechDictation, OperatorStore, Views
+│   ├── OperatorShare/     # iOS Share Sheet extension
+│   └── OperatorWidget/    # Home & Lock Screen WidgetKit extension
+├── LICENSE            # MIT
+└── README.md
 ```
 
-## Quick Start
+---
 
-### 1. Start the Hub (`hub/`)
+## Quick Start (Humans)
+
+### Prerequisites
+
+- **Mac:** macOS 14+, Python 3.11+, [Tailscale](https://tailscale.com/), and optionally [TensorFold](https://github.com/ml-explore/mlx-lm) / [Ollama](https://ollama.com/)
+- **CLI agents (install whichever you use):** `codex`, `claude`, `agy`, `gemini` (plus `gh` for `+ New Project` GitHub repo creation)
+- **iOS:** Xcode 16+ (or newer), [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), and an Apple Developer account (free or paid; paid lasts 1 year per provisioning profile)
+
+### 1. Start the Hub
 
 ```bash
-cd hub
+git clone https://github.com/maschad96/operator.git
+cd operator/hub
+
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
+
 cp .env.example .env
-# Edit .env as needed (e.g., OPERATOR_TAILSCALE_URL, optional OPERATOR_VAULT_PATH)
+# Optional: edit .env to set OPERATOR_TAILSCALE_URL, OPERATOR_VAULT_PATH, etc.
+
+# Verify tests pass
+pytest -q
+
+# Start locally on loopback
 uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
 
-Expose privately to your tailnet (never the public internet):
+On first launch, the Hub automatically creates a 256-bit bearer token at `~/.config/operator-hub/token` (mode `0600`).
+
+### 2. Expose Privately Over Tailscale
+
+Never expose port `8787` to the public internet. Use Tailscale Serve:
 
 ```bash
 tailscale serve --bg --https=8787 http://127.0.0.1:8787
+tailscale serve status
 ```
 
-The Hub auto-generates a bearer token at `~/.config/operator-hub/token` (mode `0600`) on first startup. For Gemini CLI headless runs under `launchd`, store `GEMINI_API_KEY=...` in `~/.config/operator-hub/gemini.env` (mode `0600`).
-
-### 2. Build the iOS App (`ios/`)
-
-1. Edit `ios/project.yml` and `ios/Shared/OperatorConfig.swift` to replace:
-   - `YOUR_TEAM_ID` with your Apple Developer Team ID
-   - `com.example.operator*` with your bundle identifier prefix
-   - `group.com.example.operator` with your App Group ID
-2. Generate the Xcode project and install onto your iPhone:
+Grab your Tailscale HTTPS URL (e.g., `https://your-mac.your-tailnet.ts.net:8787`) and print your token when pairing:
 
 ```bash
-cd ios
+cat ~/.config/operator-hub/token
+```
+
+### 3. (Optional) Run the Hub Always-On with `launchd`
+
+Create `~/Library/LaunchAgents/com.operator.hub.plist` (replace `/PATH/TO/operator` with your clone path):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.operator.hub</string>
+  <key>WorkingDirectory</key><string>/PATH/TO/operator/hub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/PATH/TO/operator/hub/.venv/bin/uvicorn</string>
+    <string>app.main:app</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>8787</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/operator-hub.log</string>
+  <key>StandardErrorPath</key><string>/tmp/operator-hub.log</string>
+</dict>
+</plist>
+```
+
+Load it:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.operator.hub.plist
+curl -sf http://127.0.0.1:8787/api/health
+```
+
+> **Gemini CLI under `launchd`:** `launchd` does not inherit your interactive shell environment. Store your key in `~/.config/operator-hub/gemini.env` (`chmod 600`) as `GEMINI_API_KEY=...`; the Hub loads it automatically for Gemini runs without logging it.
+
+### 4. Build & Install the iOS App
+
+1. Update the signing placeholders in two files:
+   - `ios/project.yml`: replace `YOUR_TEAM_ID` with your Apple Team ID and `com.example.operator*` with your bundle identifier prefix.
+   - `ios/Shared/OperatorConfig.swift`: match `appGroupID` (`group.<your-prefix>.operator`) and `keychainService` (`<your-prefix>.operator.auth`).
+2. Generate the Xcode project and run on your iPhone:
+
+```bash
+cd ../ios
 xcodegen generate
 open Operator.xcodeproj
 ```
 
-3. On first launch, tap **Pair Mac Hub** and enter your Tailscale HTTPS URL plus the contents of `~/.config/operator-hub/token`.
+3. Select your iPhone as the run destination, ensure Automatic Signing is active for **Operator**, **OperatorShare**, and **OperatorWidget**, and hit **Run**.
+4. On first launch, enter your Tailscale HTTPS URL and bearer token, then tap **Test & Save Connection**.
 
-## Security Defaults
+### 5. Bind the Action Button (Optional)
 
-- Hub binds to `127.0.0.1:8787` by default; pair with tailnet-only `tailscale serve`.
-- Constant-time bearer-token authentication on all endpoints except minimal `/api/health`.
-- Sliding-window rate limits, strict request-size limits, security headers, path confinement, and SSRF-guarded URL fetching.
-- Strictly read-only `PhotosPicker` access; agent safety preamble blocks photo/video deletion and destructive commands.
+On iPhone 15 Pro / 16 Pro / 17 Pro:
+**Settings → Action Button → Shortcut → Operator → Ask Operator (Voice)**
 
-## Tests
+One press anywhere opens Operator directly into live speech-to-text dictation.
+
+---
+
+## Agent Setup Guide (For AI Coding Agents)
+
+If you are an autonomous agent (Codex, Claude Code, Antigravity, Gemini CLI, etc.) deploying Operator for a user, follow this deterministic sequence and verify every postcondition:
 
 ```bash
+# 1. Inspect host environment
+python3 --version          # require >= 3.11
+which tailscale xcodegen gh codex claude agy gemini || true
+
+# 2. Set up Hub venv & verify unit tests
 cd hub
-pytest -q
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest -q        # expect: 12 passed
+
+# 3. Configure environment (never commit .env or secrets)
+cp -n .env.example .env || true
+# Populate OPERATOR_TAILSCALE_URL from `tailscale status --json` Self.DNSName (strip trailing dot)
+# Keep OPERATOR_HOST=127.0.0.1 and OPERATOR_PORT=8787
+# Optional: set OPERATOR_VAULT_PATH only if the user wants Markdown/Obsidian vault search
+
+# 4. If user uses Gemini CLI and GEMINI_API_KEY is in shell env, persist privately for launchd:
+# umask 077 && mkdir -p ~/.config/operator-hub && printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > ~/.config/operator-hub/gemini.env
+
+# 5. Start Hub bound strictly to loopback & verify health + auth boundary
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8787 &
+sleep 1
+curl -sf http://127.0.0.1:8787/api/health
+# Expect: {"status":"ok","version":"1.0.0"}
+test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/pulse)" = "401"
+
+# 6. Expose tailnet-only via Tailscale Serve
+tailscale serve --bg --https=8787 http://127.0.0.1:8787
+TOKEN="$(cat ~/.config/operator-hub/token)"
+curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8787/api/devices/check"
+
+# 7. Build iOS app with XcodeGen (verify Simulator first if no Team ID yet)
+cd ../ios
+xcodegen generate
+xcodebuild -project Operator.xcodeproj -scheme Operator \
+  -configuration Debug -destination "generic/platform=iOS Simulator" \
+  CODE_SIGNING_ALLOWED=NO build
 ```
+
+### Key Implementation Contracts & Gotchas
+
+- **Do NOT replace `HubClient.consumeSSE` with `URLSession.AsyncBytes.lines`:** Swift's `AsyncLineSequence` drops blank lines, which breaks SSE `\n\n` event framing.
+- **Edit `ios/project.yml`, never generated `Info.plist` files:** `xcodegen generate` regenerates plists from `info.properties` on all 3 targets.
+- **Swift 6 `@MainActor` callbacks:** Non-main OS callbacks (`SFSpeechRecognizer.requestAuthorization`, `AVAudioInputNode.installTap`, `recognitionTask`) live inside the non-isolated `SpeechBridge` enum in `SpeechDictation.swift` to prevent `_dispatch_assert_queue_fail` (`SIGTRAP`).
+- **Codex sandbox rules:**
+  - `plan` mode uses inline `-c permissions.plan_net.network.enabled=true -c 'permissions.plan_net.filesystem={ "/" = "read" }' -c 'default_permissions="plan_net"'` (read-only filesystem + live network).
+  - `execute` mode passes `sandbox_workspace_write.network_access=true` and adds `.git/` as writable (`--add-dir` on `exec`, `sandbox_workspace_write.writable_roots` on `resume`).
+- **Optional USB bootstrap pairing (physical iPhone):** You can push a temporary `Documents/pairing.json` (`{"url":"https://...","token":"..."}`) via `xcrun devicectl device copy to`. `OperatorConfig.importBootstrapPairingIfPresent()` stores credentials in Keychain/App Group and immediately deletes `pairing.json`.
+
+---
+
+## Configuration Reference
+
+| Variable | Default | Description |
+|---|---|---|
+| `OPERATOR_HOST` | `127.0.0.1` | Bind address (keep loopback behind `tailscale serve`). |
+| `OPERATOR_PORT` | `8787` | Hub HTTP port. |
+| `OPERATOR_TOKEN_FILE` | `~/.config/operator-hub/token` | Auto-generated `0600` bearer token file. |
+| `OPERATOR_BEARER_TOKEN` | _(unset)_ | Optional explicit token override (prefer `TOKEN_FILE`). |
+| `OPERATOR_TAILSCALE_URL` | `""` | Your tailnet HTTPS URL returned in `/api/pairing` & `/api/pulse`. |
+| `OPERATOR_TENSORFOLD_URL` | `http://127.0.0.1:8080` | OpenAI-compatible TensorFold endpoint. |
+| `OPERATOR_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama REST API endpoint (also used for fast commit drafts). |
+| `OPERATOR_NOCA_URL` | `""` | Optional NOCA service health probe URL. |
+| `OPERATOR_VAULT_PATH` | `""` | Optional Markdown/Obsidian vault directory (`Inbox/` capture + search). |
+| `OPERATOR_PROJECT_ROOTS` | `dev,saas,repos` | Comma-separated workspace dirs relative to `$HOME`. |
+| `OPERATOR_FAVORITE_REPOS` | `""` | Comma-separated repo names pinned at the top of Project Explorer. |
+| `OPERATOR_GITHUB_OWNERS` | `""` | Allowlist for `+ New Project`; auto-detected via `gh` when blank. |
+| `OPERATOR_ALLOWED_ROOTS` | _(derived)_ | Absolute path confinement roots for git/commit/artifact endpoints. |
+| `OPERATOR_DB_PATH` | `./data/operator.sqlite` | SQLite WAL database path. |
+| `OPERATOR_SCRATCH_DIR` | `./scratch` | Default sandbox workspace for ad-hoc agent runs. |
+
+---
+
+## API Reference
+
+All routes except `GET /api/health` require `Authorization: Bearer <token>`.
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /api/health` | Public minimal liveness check (`{"status":"ok","version":"1.0.0"}`). |
+| `GET /api/devices/check` | Auth test + playbook list. |
+| `GET /api/pairing` | Returns configured Hub URL & token (authenticated). |
+| `GET /api/pulse` | Host RAM/disk/load/uptime, service probes, CLI agent inventory, repos. |
+| `GET /api/usage?refresh=false` | Live Gemini (`agy`) & Codex quota limits (60s cache). |
+| `GET /api/models` | Discovers available TensorFold and Ollama models. |
+| `POST /api/brain/stream` | SSE local LLM chat streaming with optional vault RAG, URL fetch, vision image. |
+| `POST /api/brain/sync` | Synchronous Brain endpoint (used by Siri/AppIntents). |
+| `GET /api/threads` · `GET/DELETE /api/threads/{id}` | Brain conversation CRUD. |
+| `POST /api/agents/run` | Starts a headless `codex`, `claude`, `agy`, or `gemini` run. |
+| `GET /api/agents/threads` · `GET /api/agents/runs` | Lists grouped multi-turn agent chats or individual runs. |
+| `GET /api/agents/runs/{id}` · `GET /api/agents/runs/{id}/thread` | Run detail + full multi-turn chain and events. |
+| `GET /api/agents/runs/{id}/stream?after_seq=0` | Live SSE event stream for an active run. |
+| `POST /api/agents/runs/{id}/followup` | Resumes session with mode/effort override or `reference_run_id`. |
+| `POST /api/agents/runs/{id}/stop` | Terminates a running agent process group. |
+| `GET /api/agents/runs/{id}/artifacts/{index}` | Authenticated image serving for captured run screenshots. |
+| `GET /api/agents/runs/{id}/git` | Git branch, dirty files, and normalized GitHub URL. |
+| `POST /api/agents/runs/{id}/commit/draft` | Auto-drafts a lowercase Conventional Commit message. |
+| `POST /api/agents/runs/{id}/commit` | Stages all changes, commits, and optionally pushes. |
+| `GET/POST /api/agents/codex/effort` | Reads/updates global `model_reasoning_effort` in `~/.codex/config.toml`. |
+| `GET /api/projects` · `POST /api/projects` | Concurrent project tree scan & `+ New Project` scaffold (`gh` optional). |
+| `GET /api/vault/search` · `POST /api/vault/capture` | Ranked search & atomic `Inbox/` capture (when `OPERATOR_VAULT_PATH` is set). |
+| `GET /api/url/preview` | SSRF-guarded URL metadata & text extraction. |
+
+---
+
+## Security Model
+
+- **Network boundary:** Loopback bind (`127.0.0.1`) + private `tailscale serve` HTTPS. No port forwarding, no public ingress.
+- **Auth & headers:** Constant-time `hmac.compare_digest` bearer checks, `12 MB` body cap, `nosniff` / `DENY` / `no-referrer` / `no-store` headers, and per-IP sliding-window rate limiting.
+- **Filesystem safety:** `safe_resolve_under` confines git, commit, vault, and artifact endpoints strictly inside configured workspace roots; path traversal in project slugs or filenames raises `400`.
+- **SSRF protection:** `/api/url/preview` and Brain URL distillation block private, loopback, link-local, CGNAT (`100.64.0.0/10`), `.ts.net`, credentialed, and non-HTTP(S) URLs, re-validating redirects.
+- **Photo library safety:** Strictly read-only `PhotosPicker` import; no delete or write permissions requested.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| iPhone says **Tailscale Off** | Ensure Tailscale is connected on both iPhone and Mac, and verify `tailscale serve status`. |
+| `401 Unauthorized` | Re-copy `~/.config/operator-hub/token` into **Pulse → Connection & Token**. |
+| Gemini exits `41` under `launchd` | Add `GEMINI_API_KEY=...` to `~/.config/operator-hub/gemini.env` (`chmod 600`) and restart the Hub. |
+| `claude` returns auth error | Run `claude auth login` in a terminal on your Mac. |
+| `xcodebuild` complains about missing `NSExtension` | Run `xcodegen generate` from `ios/` so plists regenerate from `project.yml`. |
+| Usage limits show unavailable | Gemini quotas require `agy usage --json` logged in; Codex quotas read `~/.codex/sessions/**/*.jsonl`. |
+
+---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
