@@ -252,6 +252,34 @@ public actor HubClient {
         )
     }
 
+    public func fetchRunIOS(runID: String) async throws -> IOSProjectState {
+        try await sendJSON(IOSProjectState.self, path: "/api/agents/runs/\(runID)/ios", timeout: 15)
+    }
+
+    public func startIOSInstall(
+        runID: String,
+        scheme: String?,
+        configuration: String = "Debug",
+        launch: Bool = true
+    ) async throws -> IOSBuildStatus {
+        var payload: [String: Any] = [
+            "configuration": configuration,
+            "launch": launch
+        ]
+        if let scheme, !scheme.isEmpty { payload["scheme"] = scheme }
+        return try await sendJSON(
+            IOSBuildStatus.self,
+            path: "/api/agents/runs/\(runID)/ios/install",
+            method: "POST",
+            payload: payload,
+            timeout: 20
+        )
+    }
+
+    public func fetchIOSBuild(buildID: String) async throws -> IOSBuildStatus {
+        try await sendJSON(IOSBuildStatus.self, path: "/api/ios/builds/\(buildID)", timeout: 10)
+    }
+
     public func fetchUsage(refresh: Bool = false) async throws -> UsageResponse {
         let qs = refresh ? "?refresh=true" : ""
         return try await sendJSON(UsageResponse.self, path: "/api/usage\(qs)", timeout: 15)

@@ -15,6 +15,7 @@ from .brain import PLAYBOOKS, list_models, run_brain_sync, stream_brain
 from .config import Settings, load_settings
 from .db import OperatorDB
 from .git_ops import commit_workspace, draft_commit_message, get_repo_git_state
+from .ios_deploy import IOSDeployManager
 from .projects import create_project, scan_projects
 from .security import SecurityError, SlidingWindowRateLimiter, fetch_url_text, safe_resolve_under, verify_bearer_token
 from .system import collect_pulse
@@ -83,6 +84,12 @@ class CommitRequest(BaseModel):
     push: bool = False
 
 
+class IOSInstallRequest(BaseModel):
+    scheme: str | None = Field(default=None, max_length=120)
+    configuration: Literal["Debug", "Release"] = "Debug"
+    launch: bool = True
+
+
 class VaultCaptureRequest(BaseModel):
     title: str = Field(min_length=1, max_length=140)
     body: str = Field(min_length=1, max_length=40000)
@@ -98,6 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     db = OperatorDB(cfg.db_path)
     runner = AgentRunner(cfg, db)
+    ios_deployer = IOSDeployManager(cfg)
     limiter = SlidingWindowRateLimiter()
 
     @asynccontextmanager
@@ -113,6 +121,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.db = db
     app.state.runner = runner
+    app.state.ios_deployer = ios_deployer
 
     @app.middleware("http")
     async def security_and_limits_middleware(request: Request, call_next):
@@ -389,6 +398,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))
 
+    # --- iOS Build & Install (devicectl push + tailnet HTTPS OTA fallback) ---
+    @app.get("/api/agents/runs/{run_id}/ios")
+    async def get_agent_run_ios(run_id: str, _: str = Depends(require_auth)):
+        from pathlib import Path
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        ws = safe_resolve_under(cfg.allowed_roots, Path(run["workspace"]))
+        return await asyncio.to_thread(ios_deployer.detect_state, ws)
+
+    @app.post("/api/agents/runs/{run_id}/ios/install")
+    async def install_agent_run_ios(run_id: str, req: IOSInstallRequest, client_ip: str = Depends(require_auth)):
+        from pathlib import Path
+        if not limiter.allow(f"ios:{client_ip}", limit=10, window_seconds=60.0):
+            raise HTTPException(status_code=429, detail="iOS build rate limit exceeded")
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        ws = safe_resolve_under(cfg.allowed_roots, Path(run["workspace"]))
+        try:
+            return await ios_deployer.start_install(
+                ws,
+                run_id=run_id,
+                scheme=req.scheme,
+                configuration=req.configuration,
+                launch=req.launch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/ios/builds/{build_id}")
+    async def get_ios_build(build_id: str, _: str = Depends(require_auth)):
+        job = ios_deployer.get_job(build_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Build not found")
+        return job
+
+    # OTA endpoints intentionally omit Bearer auth because Apple's itunesstored
+    # cannot send custom Authorization headers. Access requires a 192-bit CSPRNG
+    # expiring token (30m TTL, max download cap) over tailnet-only HTTPS.
+    @app.api_route("/api/ios/ota/{token}/manifest.plist", methods=["GET", "HEAD"])
+    async def serve_ios_ota_manifest(token: str):
+        resolved = ios_deployer.resolve_ota_artifact(token, "manifest", consume_download=False)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="OTA manifest not found or expired")
+        path, media_type, filename = resolved
+        return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/api/ios/ota/{token}/app.ipa", methods=["GET", "HEAD"])
+    async def serve_ios_ota_ipa(token: str, request: Request):
+        consume = request.method == "GET" and not request.headers.get("range")
+        resolved = ios_deployer.resolve_ota_artifact(token, "ipa", consume_download=consume)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="OTA package not found or expired")
+        path, media_type, filename = resolved
+        return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/agents/runs/{run_id}/stream")
     async def stream_agent_run(run_id: str, after_seq: int = Query(default=0, ge=0), _: str = Depends(require_auth)):
         run = db.get_run(run_id)
@@ -515,6 +581,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc))
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))
+
+    # --- iOS Build & Install (devicectl push + tailnet HTTPS OTA fallback) ---
+    @app.get("/api/agents/runs/{run_id}/ios")
+    async def get_agent_run_ios(run_id: str, _: str = Depends(require_auth)):
+        from pathlib import Path
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        ws = safe_resolve_under(cfg.allowed_roots, Path(run["workspace"]))
+        return await asyncio.to_thread(ios_deployer.detect_state, ws)
+
+    @app.post("/api/agents/runs/{run_id}/ios/install")
+    async def install_agent_run_ios(run_id: str, req: IOSInstallRequest, client_ip: str = Depends(require_auth)):
+        from pathlib import Path
+        if not limiter.allow(f"ios:{client_ip}", limit=10, window_seconds=60.0):
+            raise HTTPException(status_code=429, detail="iOS build rate limit exceeded")
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        ws = safe_resolve_under(cfg.allowed_roots, Path(run["workspace"]))
+        try:
+            return await ios_deployer.start_install(
+                ws,
+                run_id=run_id,
+                scheme=req.scheme,
+                configuration=req.configuration,
+                launch=req.launch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/ios/builds/{build_id}")
+    async def get_ios_build(build_id: str, _: str = Depends(require_auth)):
+        job = ios_deployer.get_job(build_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Build not found")
+        return job
+
+    # OTA endpoints intentionally omit Bearer auth because Apple's itunesstored
+    # cannot send custom Authorization headers. Access requires a 192-bit CSPRNG
+    # expiring token (30m TTL, max download cap) over tailnet-only HTTPS.
+    @app.api_route("/api/ios/ota/{token}/manifest.plist", methods=["GET", "HEAD"])
+    async def serve_ios_ota_manifest(token: str):
+        resolved = ios_deployer.resolve_ota_artifact(token, "manifest", consume_download=False)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="OTA manifest not found or expired")
+        path, media_type, filename = resolved
+        return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/api/ios/ota/{token}/app.ipa", methods=["GET", "HEAD"])
+    async def serve_ios_ota_ipa(token: str, request: Request):
+        consume = request.method == "GET" and not request.headers.get("range")
+        resolved = ios_deployer.resolve_ota_artifact(token, "ipa", consume_download=consume)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="OTA package not found or expired")
+        path, media_type, filename = resolved
+        return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": "no-store"})
 
     # --- Notes Vault (optional; set OPERATOR_VAULT_PATH) ---
     @app.get("/api/vault/search")

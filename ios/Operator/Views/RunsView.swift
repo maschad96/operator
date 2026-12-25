@@ -225,7 +225,9 @@ struct RunDetailView: View {
     @State private var referencedRun: AgentRun?
     @State private var showLogsSheet = false
     @State private var showCommitSheet = false
+    @State private var showIOSInstallSheet = false
     @State private var liveGitState: RepoGitState?
+    @State private var liveIOSState: IOSProjectState?
     @State private var isDispatching = false
     @State private var streamTask: Task<Void, Never>?
     @FocusState private var inputFocused: Bool
@@ -254,41 +256,82 @@ struct RunDetailView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Compact Repo/Agent/Turn header strip
-                HStack(spacing: 8) {
+                // Compact Agent/Turn + Action header strip (navbar already shows repo_name)
+                let showInstallPill = !latestRun.isActive && (liveIOSState?.is_ios == true)
+                let showCommitPill = !latestRun.isActive && (liveGitState?.is_git == true) && ((liveGitState?.changed_count ?? 0) > 0)
+                let iosReady = (liveIOSState?.device_connected == true) || (liveIOSState?.ota_capable == true)
+                let iosActive = liveIOSState?.latest_build?.isActive == true
+                HStack(spacing: 7) {
                     Text(latestRun.agent.uppercased())
                         .font(.system(size: 10, weight: .black, design: .monospaced))
                         .foregroundStyle(OpTheme.canvas)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(latestRun.isActive ? OpTheme.amber : OpTheme.mint, in: Capsule())
-                    Text(latestRun.repo_name)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(OpTheme.ink)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if !(showInstallPill && showCommitPill) {
+                        Text(latestRun.repo_name)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(OpTheme.ink)
+                            .lineLimit(1)
+                    }
                     Text("· \(turns.count) \(turns.count == 1 ? "turn" : "turns")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(OpTheme.muted)
-                    Spacer()
-                    if !latestRun.isActive, let gs = liveGitState, gs.is_git, gs.changed_count > 0 {
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    if showInstallPill {
+                        Button {
+                            showIOSInstallSheet = true
+                            Haptics.tap()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if iosActive {
+                                    ProgressView().controlSize(.mini).tint(OpTheme.canvas)
+                                } else {
+                                    Image(systemName: "iphone.and.arrow.forward")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
+                                Text(iosActive ? "Building" : "Install")
+                                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(iosReady || iosActive ? OpTheme.canvas : OpTheme.amber)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                iosReady || iosActive ? OpTheme.sky : OpTheme.amber.opacity(0.14),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(iosReady || iosActive ? Color.clear : OpTheme.amber.opacity(0.5), lineWidth: 1)
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    if showCommitPill, let gs = liveGitState {
                         Button {
                             showCommitSheet = true
                             Haptics.tap()
                         } label: {
                             Label("Commit (\(gs.changed_count))", systemImage: "checkmark.seal.fill")
                                 .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                                .lineLimit(1)
                                 .foregroundStyle(OpTheme.canvas)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
                                 .background(OpTheme.mint, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    } else if latestRun.isActive {
+                    }
+                    if latestRun.isActive {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini).tint(OpTheme.amber)
                             Text("LIVE")
                                 .font(.system(size: 10, weight: .black, design: .monospaced))
                                 .foregroundStyle(OpTheme.amber)
                         }
-                    } else if latestRun.session_id != nil {
+                    } else if !showInstallPill && !showCommitPill && latestRun.session_id != nil {
                         Label("Linked", systemImage: "link")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(OpTheme.mint)
@@ -413,6 +456,12 @@ struct RunDetailView: View {
             }
             .sheet(isPresented: $showLogsSheet) {
                 RunLogsSheet(run: latestRun, events: latestEvents)
+            }
+            .sheet(isPresented: $showIOSInstallSheet) {
+                IOSInstallSheet(run: latestRun, initialState: liveIOSState) { updatedState in
+                    liveIOSState = updatedState
+                }
+                .environmentObject(store)
             }
             .sheet(isPresented: $showCommitSheet) {
                 CommitSheet(run: latestRun, gitState: liveGitState) { result in
@@ -702,6 +751,9 @@ struct RunDetailView: View {
         if let gs = try? await store.client.fetchRunGit(runID: initialRun.id) {
             liveGitState = gs
         }
+        if let ios = try? await store.client.fetchRunIOS(runID: initialRun.id) {
+            liveIOSState = ios
+        }
         do {
             let resp = try await store.client.fetchRunThread(id: initialRun.id)
             if !resp.runs.isEmpty {
@@ -754,6 +806,9 @@ struct RunDetailView: View {
                                 }
                                 if let gs = try? await store.client.fetchRunGit(runID: runID) {
                                     self.liveGitState = gs
+                                }
+                                if let ios = try? await store.client.fetchRunIOS(runID: runID) {
+                                    self.liveIOSState = ios
                                 }
                                 await store.refreshRunsAndThreads()
                                 Haptics.success()
@@ -839,7 +894,7 @@ private struct TurnChatView: View {
                 }
 
                 if displayedOutput.isEmpty && turn.isActive {
-                    Text(liveActivity ?? "Thinking locally…")
+                    Text(liveActivity ?? "Thinking on M4 Max…")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(OpTheme.muted)
                 } else if !displayedOutput.isEmpty {
@@ -879,7 +934,7 @@ private struct TurnChatView: View {
                                 .background(OpTheme.elevated, in: Capsule())
                         }
                         Button { onSaveObsidian(displayedOutput) } label: {
-                            Label("Vault", systemImage: "tray.and.arrow.down")
+                            Label("Obsidian", systemImage: "tray.and.arrow.down")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(OpTheme.muted)
                                 .padding(.horizontal, 9)
@@ -941,6 +996,367 @@ private struct MarkdownBlockText: View {
         return Text(attr)
             .font(.system(size: size, weight: weight))
             .foregroundStyle(color)
+    }
+}
+
+private struct IOSInstallSheet: View {
+    @EnvironmentObject private var store: OperatorStore
+    @Environment(\.dismiss) private var dismiss
+
+    let run: AgentRun
+    let initialState: IOSProjectState?
+    let onStateUpdated: (IOSProjectState) -> Void
+
+    @State private var iosState: IOSProjectState?
+    @State private var activeBuild: IOSBuildStatus?
+    @State private var selectedScheme: String = ""
+    @State private var configuration: String = "Debug"
+    @State private var launchAfterInstall = true
+    @State private var isStarting = false
+    @State private var isRefreshing = false
+    @State private var errorMessage: String?
+    @State private var pollTask: Task<Void, Never>?
+
+    init(run: AgentRun, initialState: IOSProjectState?, onStateUpdated: @escaping (IOSProjectState) -> Void) {
+        self.run = run
+        self.initialState = initialState
+        self.onStateUpdated = onStateUpdated
+        _iosState = State(initialValue: initialState)
+        _activeBuild = State(initialValue: initialState?.latest_build)
+        _selectedScheme = State(initialValue: initialState?.scheme ?? "")
+    }
+
+    private var deviceConnected: Bool { iosState?.device_connected == true }
+    private var otaCapable: Bool { iosState?.ota_capable == true }
+    private var hasDistCert: Bool { iosState?.distribution_cert == true }
+    private var canStartBuild: Bool { (deviceConnected || otaCapable) && !isStarting && (activeBuild?.isActive != true) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Text(run.repo_name)
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OpTheme.ink)
+                        Spacer()
+                        Text(iosState?.project_file ?? "iOS Project")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(OpTheme.mint)
+                            .lineLimit(1)
+                    }
+
+                    if let schemes = iosState?.schemes, schemes.count > 1 {
+                        Picker("Scheme", selection: $selectedScheme) {
+                            ForEach(schemes, id: \.self) { s in
+                                Text(s).tag(s)
+                            }
+                        }
+                        .tint(OpTheme.mint)
+                    } else if !selectedScheme.isEmpty {
+                        HStack {
+                            Text("Scheme").foregroundStyle(OpTheme.muted)
+                            Spacer()
+                            Text(selectedScheme)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(OpTheme.ink)
+                        }
+                    } else if iosState?.project_type == "xcodegen" {
+                        HStack {
+                            Text("Scheme").foregroundStyle(OpTheme.muted)
+                            Spacer()
+                            Text("Auto (after xcodegen)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(OpTheme.muted)
+                        }
+                    }
+
+                    if deviceConnected {
+                        Picker("Build", selection: $configuration) {
+                            Text("Debug").tag("Debug")
+                            Text("Release").tag("Release")
+                        }
+                        .pickerStyle(.segmented)
+                        Toggle("Launch after install", isOn: $launchAfterInstall)
+                            .tint(OpTheme.mint)
+                    } else {
+                        HStack {
+                            Text("Build").foregroundStyle(OpTheme.muted)
+                            Spacer()
+                            Text("Release (Ad-Hoc OTA)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(OpTheme.muted)
+                        }
+                    }
+                } header: {
+                    Text("iOS Target")
+                }
+
+                Section {
+                    if deviceConnected {
+                        HStack(spacing: 10) {
+                            Image(systemName: "cable.connector")
+                                .foregroundStyle(OpTheme.mint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Direct push ready")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(OpTheme.mint)
+                                Text("\(iosState?.device_name ?? "iPhone") reachable via USB/Wi-Fi (devicectl).")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(OpTheme.muted)
+                            }
+                        }
+                    } else if otaCapable {
+                        HStack(spacing: 10) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .foregroundStyle(OpTheme.sky)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Tailscale OTA ready")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(OpTheme.sky)
+                                Text("Phone isn't on USB/Wi-Fi. Hub will archive & sign an Ad-Hoc IPA served over expiring tailnet HTTPS.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(OpTheme.muted)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(OpTheme.amber)
+                                Text("No delivery route right now")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(OpTheme.amber)
+                            }
+                            Text(
+                                hasDistCert
+                                    ? "iPhone isn't reachable over USB/Wi-Fi and Tailscale HTTPS URL is missing."
+                                    : "iPhone isn't on USB/Wi-Fi right now, and no Apple Distribution certificate was found in Keychain for cellular OTA. Add one once in Xcode → Settings → Accounts → Manage Certificates, or connect over USB/Wi-Fi."
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(OpTheme.muted)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Button {
+                        Task { await refreshState() }
+                    } label: {
+                        HStack {
+                            Label("Re-check device & certs", systemImage: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            if isRefreshing { ProgressView().controlSize(.mini).tint(OpTheme.mint) }
+                        }
+                    }
+                    .disabled(isRefreshing)
+                } header: {
+                    Text("Delivery Path")
+                }
+
+                if let build = activeBuild {
+                    Section {
+                        HStack(spacing: 9) {
+                            if build.isActive {
+                                ProgressView().controlSize(.small).tint(OpTheme.amber)
+                            } else if build.status == "installed" {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(OpTheme.mint)
+                            } else if build.status == "ota_ready" {
+                                Image(systemName: "arrow.down.app.fill").foregroundStyle(OpTheme.sky)
+                            } else {
+                                Image(systemName: "xmark.octagon.fill").foregroundStyle(OpTheme.crimson)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(build.step)
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(
+                                        build.status == "installed" ? OpTheme.mint :
+                                            build.status == "ota_ready" ? OpTheme.sky :
+                                            build.status == "failed" || build.status == "expired" ? OpTheme.crimson : OpTheme.ink
+                                    )
+                                if !build.summary.isEmpty {
+                                    Text(build.summary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(OpTheme.muted)
+                                }
+                            }
+                        }
+
+                        if build.status == "ota_ready",
+                           let raw = build.ota_install_url,
+                           let url = URL(string: raw) {
+                            Button {
+                                UIApplication.shared.open(url)
+                                Haptics.firm()
+                            } label: {
+                                Label("Install on iPhone", systemImage: "arrow.down.circle.fill")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(OpTheme.sky)
+
+                            if let exp = build.ota_expires_at {
+                                let mins = max(0, Int((exp - Date().timeIntervalSince1970) / 60))
+                                Text("Signed link valid for ~\(mins)m · \(build.ota_downloads) download\(build.ota_downloads == 1 ? "" : "s")")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(OpTheme.muted)
+                            }
+                        }
+
+                        if let err = build.error, !err.isEmpty, build.status == "failed" {
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundStyle(OpTheme.crimson)
+                                .textSelection(.enabled)
+                        }
+
+                        if !build.logs.isEmpty {
+                            DisclosureGroup("Build log (\(build.logs.count))") {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(Array(build.logs.enumerated()), id: \.offset) { _, line in
+                                            Text(line)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(line.localizedCaseInsensitiveContains("error:") || line.contains("FAILED") ? OpTheme.crimson : OpTheme.ink.opacity(0.85))
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                                .frame(maxHeight: 160)
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .tint(OpTheme.muted)
+                        }
+                    } header: {
+                        Text("Build Status · \(build.id.prefix(6))")
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(OpTheme.crimson)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(OpTheme.canvas)
+            .navigationTitle("Install on iPhone")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await startBuild() }
+                    } label: {
+                        if isStarting || activeBuild?.isActive == true {
+                            ProgressView().tint(OpTheme.sky)
+                        } else {
+                            Text(activeBuild?.status == "failed" ? "Retry" : "Build & Send")
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundStyle(canStartBuild ? OpTheme.sky : OpTheme.muted)
+                        }
+                    }
+                    .disabled(!canStartBuild)
+                }
+            }
+            .task {
+                await refreshState()
+                if let b = activeBuild, b.isActive {
+                    startPolling(buildID: b.id)
+                }
+            }
+            .onDisappear {
+                pollTask?.cancel()
+            }
+        }
+    }
+
+    private func refreshState() async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            let st = try await store.client.fetchRunIOS(runID: run.id)
+            iosState = st
+            onStateUpdated(st)
+            if selectedScheme.isEmpty, let s = st.scheme {
+                selectedScheme = s
+            }
+            if activeBuild == nil || st.latest_build?.isActive == true {
+                activeBuild = st.latest_build
+            }
+            if let b = activeBuild, b.isActive {
+                startPolling(buildID: b.id)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func startBuild() async {
+        isStarting = true
+        errorMessage = nil
+        defer { isStarting = false }
+        Haptics.firm()
+        do {
+            let schemeArg = selectedScheme.isEmpty ? nil : selectedScheme
+            let cfg = deviceConnected ? configuration : "Release"
+            let job = try await store.client.startIOSInstall(
+                runID: run.id,
+                scheme: schemeArg,
+                configuration: cfg,
+                launch: launchAfterInstall
+            )
+            activeBuild = job
+            startPolling(buildID: job.id)
+        } catch {
+            errorMessage = error.localizedDescription
+            Haptics.error()
+        }
+    }
+
+    private func startPolling(buildID: String) {
+        pollTask?.cancel()
+        pollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if Task.isCancelled { break }
+                do {
+                    let latest = try await store.client.fetchIOSBuild(buildID: buildID)
+                    await MainActor.run {
+                        activeBuild = latest
+                    }
+                    if !latest.isActive {
+                        if let st = try? await store.client.fetchRunIOS(runID: run.id) {
+                            await MainActor.run {
+                                iosState = st
+                                onStateUpdated(st)
+                            }
+                        }
+                        await MainActor.run {
+                            if latest.status == "installed" {
+                                store.showToast(latest.summary.isEmpty ? "Installed on iPhone" : latest.summary)
+                                Haptics.success()
+                            } else if latest.status == "ota_ready" {
+                                store.showToast("Signed IPA ready — tap Install on iPhone")
+                                Haptics.success()
+                            } else if latest.status == "failed" {
+                                Haptics.error()
+                            }
+                        }
+                        break
+                    }
+                } catch {
+                    // Keep polling through brief blips
+                }
+            }
+        }
     }
 }
 

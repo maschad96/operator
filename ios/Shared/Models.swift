@@ -412,3 +412,51 @@ public struct DeviceCheckResponse: Codable, Sendable {
     public let version: String
     public let tailscale_url: String
 }
+
+public struct IOSProjectState: Codable, Sendable {
+    public let is_ios: Bool
+    public let project_dir: String?
+    public let project_file: String?
+    public let project_type: String?
+    public let has_project_yml: Bool?
+    public let scheme: String?
+    public let schemes: [String]?
+    public let device_connected: Bool?
+    public let device_name: String?
+    public let device_udid: String?
+    public let distribution_cert: Bool?
+    public let ota_capable: Bool?
+    public let latest_build: IOSBuildStatus?
+}
+
+public struct IOSBuildStatus: Codable, Identifiable, Sendable {
+    public let id: String
+    public let run_id: String
+    public let project_name: String
+    public let scheme: String
+    public let configuration: String
+    public let status: String
+    public let method: String
+    public let step: String
+    public let app_name: String
+    public let bundle_id: String
+    public let version: String
+    public let device_name: String
+    public let ota_install_url: String?
+    public let ota_expires_at: Double?
+    public let ota_downloads: Int
+    public let summary: String
+    public let error: String?
+    public let logs: [String]
+    public let created_epoch: Double
+    public let finished_epoch: Double?
+
+    public var isActive: Bool {
+        switch status {
+        case "queued", "preparing", "generating", "building", "archiving", "installing":
+            return true
+        default:
+            return false
+        }
+    }
+}

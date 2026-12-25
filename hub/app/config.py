@@ -61,6 +61,8 @@ class Settings:
     favorite_repos: tuple[str, ...] = field(default_factory=tuple)
     github_owners: tuple[str, ...] = field(default_factory=tuple)
     project_roots: tuple[str, ...] = field(default_factory=lambda: ("dev", "saas", "repos"))
+    ios_device_udid: str = ""
+    apple_team_id: str = ""
 
 
 def load_settings() -> Settings:
@@ -101,4 +103,6 @@ def load_settings() -> Settings:
         favorite_repos=_env_csv("OPERATOR_FAVORITE_REPOS"),
         github_owners=_env_csv("OPERATOR_GITHUB_OWNERS"),
         project_roots=project_roots,
+        ios_device_udid=_env("OPERATOR_IOS_DEVICE_UDID", ""),
+        apple_team_id=_env("OPERATOR_APPLE_TEAM_ID", ""),
     )

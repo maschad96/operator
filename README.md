@@ -66,7 +66,8 @@ Every screenshot below is captured directly from the open-source SwiftUI app run
 - **Full agent power in your pocket:** Switch between **Codex**, **Claude Code**, **Antigravity (`agy`)**, and **Gemini CLI** with multi-turn session resume, per-turn plan execution (`reference_run_id`), and reasoning effort controls (`low`, `medium`, `high`, `xhigh`, `persistent`).
 - **Kernel-enforced `PLAN` mode with live network:** Codex `plan` runs use an inline read-only permission profile with outbound network enabled (`permissions.plan_net`), so agents can check live GitHub (`git ls-remote`, `gh api`) and docs while filesystem writes stay blocked by the sandbox.
 - **Visual proof after every UI run:** Any `.png`, `.jpg`, `.jpeg`, or `.webp` created or referenced during a run is automatically captured, served through an authenticated endpoint, and viewable in a native `UIScrollView` pinch-zoom/pan/swipe lightbox.
-- **Ship from your thumb:** 1-tap `Commit (N)` auto-drafts lowercase Conventional Commits using a fast non-thinking local Ollama model (`qwen3.5:9b`, falling back gracefully if unavailable) and optionally pushes upstream.
+- **Ship from your thumb:** 1-tap `Commit (N)` auto-drafts concise, specific lowercase Conventional Commits using a fast non-thinking local Ollama model (`qwen3.5:9b`, falling back gracefully if unavailable) and optionally pushes upstream.
+- **1-tap signed iOS build & install:** When an agent finishes working on an iOS workspace (`project.yml`, `.xcodeproj`, or `.xcworkspace`), tap **`Install`** right inside the chat to build, sign (automatically injecting `OPERATOR_APPLE_TEAM_ID` if the project omits `DEVELOPMENT_TEAM`), and push directly over USB/Wi-Fi via `devicectl` — or fall back to an expiring Ad-Hoc `itms-services://` OTA install over private Tailscale HTTPS when away from home.
 - **One-press Action Button & Extensions:** Includes `Ask Operator (Voice)` (`AppIntents`), a **Share Sheet extension** (send URLs, text, or screenshots straight to the Hub), and **Home/Lock Screen widgets**.
 - **Built-in guardrails:** Read-only `PhotosPicker` access (no media library deletion APIs anywhere), safety preamble injected on every agent run, constant-time bearer auth, sliding-window rate limits, path confinement, and SSRF-guarded URL previews.
 
@@ -116,6 +117,7 @@ operator/
 │   │   ├── agents.py      # Headless runner, session resume, plan_net, artifact capture
 │   │   ├── brain.py       # Playbooks, TensorFold/Ollama SSE streaming, <think> stripping
 │   │   ├── git_ops.py     # Remote URL normalization, Conventional Commit auto-draft & commit
+│   │   ├── ios_deploy.py  # Signed iOS build/install via devicectl + expiring Tailscale HTTPS OTA
 │   │   ├── projects.py    # Concurrent workspace scanner & + New Project scaffolding
 │   │   ├── usage.py       # Live Gemini (agy) & Codex rate-limit usage aggregator
 │   │   ├── vault.py       # Optional ranked Markdown/Obsidian search & Inbox/ capture
@@ -256,7 +258,7 @@ which tailscale xcodegen gh codex claude agy gemini || true
 cd hub
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest -q        # expect: 12 passed
+.venv/bin/pytest -q        # expect: 13 passed
 
 # 3. Configure environment (never commit .env or secrets)
 cp -n .env.example .env || true
@@ -315,6 +317,8 @@ xcodebuild -project Operator.xcodeproj -scheme Operator \
 | `OPERATOR_PROJECT_ROOTS` | `dev,saas,repos` | Comma-separated workspace dirs relative to `$HOME`. |
 | `OPERATOR_FAVORITE_REPOS` | `""` | Comma-separated repo names pinned at the top of Project Explorer. |
 | `OPERATOR_GITHUB_OWNERS` | `""` | Allowlist for `+ New Project`; auto-detected via `gh` when blank. |
+| `OPERATOR_IOS_DEVICE_UDID` | `""` | Optional physical iPhone UDID pin so `devicectl` installs always target your phone. |
+| `OPERATOR_APPLE_TEAM_ID` | `""` | Fallback Apple Developer Team ID injected when a project omits `DEVELOPMENT_TEAM` (also required for Ad-Hoc OTA exports). |
 | `OPERATOR_ALLOWED_ROOTS` | _(derived)_ | Absolute path confinement roots for git/commit/artifact endpoints. |
 | `OPERATOR_DB_PATH` | `./data/operator.sqlite` | SQLite WAL database path. |
 | `OPERATOR_SCRATCH_DIR` | `./scratch` | Default sandbox workspace for ad-hoc agent runs. |
@@ -346,6 +350,10 @@ All routes except `GET /api/health` require `Authorization: Bearer <token>`.
 | `GET /api/agents/runs/{id}/git` | Git branch, dirty files, and normalized GitHub URL. |
 | `POST /api/agents/runs/{id}/commit/draft` | Auto-drafts a lowercase Conventional Commit message. |
 | `POST /api/agents/runs/{id}/commit` | Stages all changes, commits, and optionally pushes. |
+| `GET /api/agents/runs/{id}/ios` | Detects iOS workspace, schemes, paired iPhone status, and `Apple Distribution` cert availability. |
+| `POST /api/agents/runs/{id}/ios/install` | Queues signed build/install (`devicectl` push or Ad-Hoc OTA fallback); rate-limited. |
+| `GET /api/ios/builds/{build_id}` | Polls build progress, log tail, and expiring `itms-services://` OTA URL. |
+| `GET/HEAD /api/ios/ota/{token}/manifest.plist` · `app.ipa` | Token-gated OTA manifest & `.ipa` (no Bearer header because `itunesstored` can't send one; 192-bit token, 30m TTL, max 6 downloads). |
 | `GET/POST /api/agents/codex/effort` | Reads/updates global `model_reasoning_effort` in `~/.codex/config.toml`. |
 | `GET /api/projects` · `POST /api/projects` | Concurrent project tree scan & `+ New Project` scaffold (`gh` optional). |
 | `GET /api/vault/search` · `POST /api/vault/capture` | Ranked search & atomic `Inbox/` capture (when `OPERATOR_VAULT_PATH` is set). |

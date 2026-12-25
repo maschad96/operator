@@ -373,3 +373,91 @@ def test_usage_endpoint_auth_and_schema(tmp_path: Path):
     body = resp.json()
     assert "providers" in body
     assert {p["provider"] for p in body["providers"]} == {"gemini", "codex"}
+
+
+def test_ios_deploy_detection_auth_and_ota(tmp_path: Path):
+    import time
+    from app.ios_deploy import _signing_overrides, build_ota_manifest
+
+    cfg = _make_settings(tmp_path)
+    ios_ws = cfg.scratch_dir / "sample-ios"
+    ios_ws.mkdir()
+    (ios_ws / "project.yml").write_text("name: SampleApp\n", encoding="utf-8")
+
+    app = create_app(cfg)
+    db = app.state.db
+    db.create_run("ios1", "codex", "execute", str(ios_ws), "sample-ios", "Build app")
+    client = TestClient(app)
+
+    assert client.get("/api/agents/runs/ios1/ios").status_code == 401
+    assert client.post("/api/agents/runs/ios1/ios/install", json={}).status_code == 401
+    assert client.get("/api/ios/builds/missing123").status_code == 401
+
+    headers = {"Authorization": "Bearer test-secret-token-value-1234567890"}
+    det = client.get("/api/agents/runs/ios1/ios", headers=headers)
+    assert det.status_code == 200
+    body = det.json()
+    assert body["is_ios"] is True
+    assert body["project_type"] == "xcodegen"
+    assert body["has_project_yml"] is True
+
+    plain_ws = cfg.scratch_dir / "plain-py"
+    plain_ws.mkdir()
+    db.create_run("py1", "codex", "plan", str(plain_ws), "plain-py", "Audit")
+    assert client.get("/api/agents/runs/py1/ios", headers=headers).json() == {"is_ios": False}
+
+    manifest_bytes = build_ota_manifest(
+        "https://example.ts.net:8787/api/ios/ota/tok123/app.ipa",
+        "com.example.sample",
+        "1.2.3",
+        "Sample App",
+    )
+    assert b"software-package" in manifest_bytes
+    assert b"com.example.sample" in manifest_bytes
+    assert b"https://example.ts.net:8787/api/ios/ota/tok123/app.ipa" in manifest_bytes
+
+    deployer = app.state.ios_deployer
+    bdir = deployer.builds_dir / "ota-test"
+    bdir.mkdir(parents=True)
+    mpath = bdir / "manifest.plist"
+    ipath = bdir / "app.ipa"
+    mpath.write_bytes(manifest_bytes)
+    ipath.write_bytes(b"FAKE-IPA-BYTES")
+
+    valid_tok = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW"
+    deployer._jobs["ota-test"] = {
+        "id": "ota-test",
+        "workspace": str(ios_ws.resolve()),
+        "app_name": "Sample App",
+        "status": "ota_ready",
+        "ota_token": valid_tok,
+        "ota_expires_at": time.time() + 300,
+        "ota_downloads": 0,
+        "manifest_path": str(mpath),
+        "ipa_path": str(ipath),
+        "created_epoch": time.time(),
+    }
+
+    assert client.get(f"/api/ios/ota/{'wrong' * 6}/manifest.plist").status_code == 404
+    assert client.get(f"/api/ios/ota/{valid_tok}/manifest.plist").status_code == 200
+    assert client.head(f"/api/ios/ota/{valid_tok}/app.ipa").status_code == 200
+    assert deployer._jobs["ota-test"]["ota_downloads"] == 0
+    ipa_resp = client.get(f"/api/ios/ota/{valid_tok}/app.ipa")
+    assert ipa_resp.status_code == 200
+    assert ipa_resp.content == b"FAKE-IPA-BYTES"
+    assert deployer._jobs["ota-test"]["ota_downloads"] == 1
+
+    pub = client.get("/api/ios/builds/ota-test", headers=headers).json()
+    assert "ota_token" not in pub
+    assert "ipa_path" not in pub
+    assert "manifest_path" not in pub
+
+    deployer._jobs["ota-test"]["ota_downloads"] = 6
+    assert client.get(f"/api/ios/ota/{valid_tok}/app.ipa").status_code == 404
+
+    deployer._jobs["ota-test"]["ota_expires_at"] = time.time() - 10
+    assert client.get(f"/api/ios/ota/{valid_tok}/manifest.plist").status_code == 404
+    assert client.get(f"/api/ios/ota/{valid_tok}/app.ipa").status_code == 404
+
+    assert _signing_overrides("YOURTEAM12", False) == ["DEVELOPMENT_TEAM=YOURTEAM12", "CODE_SIGN_STYLE=Automatic"]
+    assert _signing_overrides("CUSTOMTEAM", True) == []
