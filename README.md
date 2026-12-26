@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/maschad96/operator/actions/workflows/ci.yml"><img src="https://github.com/maschad96/operator/actions/workflows/ci.yml/badge.svg" alt="Hub CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/iOS-18%2B%20SwiftUI-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS 18+ SwiftUI" />
   <img src="https://img.shields.io/badge/Hub-FastAPI%20%2B%20Python%203.11%2B-111827?style=flat-square&logo=fastapi&logoColor=34D399" alt="FastAPI Python 3.11+" />
