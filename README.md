@@ -28,11 +28,11 @@ It is an MIT-licensed, forkable codebase (FastAPI + SQLite WAL + SwiftUI) built 
 Prompt to signed, installed iOS app — recorded directly from the real SwiftUI app against a sample `demo-app` workspace:
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="Operator 20-second demo: prompt in Agent EXEC, live BUILD SUCCEEDED stream with screenshots, 1-tap signed install, and rollback history beside operator up QR pairing" width="440" />
+  <img src="docs/images/demo.gif" alt="Operator 20-second demo: prompt in Agent EXEC, live BUILD SUCCEEDED stream with screenshots, 1-tap signed install, and rollback history beside operator up QR pairing" width="720" />
 </p>
 
 <p align="center">
-  <sub><strong>01 Prompt</strong> (<code>EXEC</code> + <em>Install on phone when done</em>) → <strong>02 Build</strong> (live SSE stream, <code>BUILD SUCCEEDED</code>, screenshot artifacts) → <strong>03 Sign &amp; Push</strong> (<code>Direct push ready</code> → <code>Installed on iPhone</code>) → <strong>04 Shipped</strong> (rollback history + <code>operator up</code> QR pairing) · <a href="docs/images/demo.mp4">Watch full-resolution MP4 (640×960, 650 KB)</a></sub>
+  <sub><strong>01 Prompt</strong> (<code>EXEC</code> + <em>Install on phone when done</em>) → <strong>02 Build</strong> (live SSE stream, <code>BUILD SUCCEEDED</code>, screenshot artifacts) → <strong>03 Sign &amp; Push</strong> (<code>Direct push ready</code> → <code>Installed on iPhone</code>) → <strong>04 Shipped</strong> (rollback history + <code>operator up</code> QR pairing) · <a href="docs/images/demo.mp4">Watch full-resolution MP4 (720×1080, 793 KB)</a></sub>
 </p>
 
 ## Fast-Path Setup (~2 Minutes)
