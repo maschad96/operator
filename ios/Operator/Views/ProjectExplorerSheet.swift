@@ -85,7 +85,6 @@ struct ProjectExplorerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Done") { dismiss() }
-                        .buttonStyle(OpGhostButtonStyle())
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -93,7 +92,7 @@ struct ProjectExplorerSheet: View {
                     } label: {
                         Label("New", systemImage: "plus")
                     }
-                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                    .tint(OpTheme.mint)
                     .accessibilityLabel("New project")
                 }
             }
@@ -425,7 +424,6 @@ struct NewProjectSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
-                        .buttonStyle(OpGhostButtonStyle())
                 }
             }
             .onAppear {

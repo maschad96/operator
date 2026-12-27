@@ -8,7 +8,7 @@ struct PulseView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: OpSpace.xxl) {
+                VStack(alignment: .leading, spacing: OpSpace.lg) {
                     hostHeroCard
                     shortcutsSection
                     usageLimitsSection
@@ -714,7 +714,6 @@ private struct QuickCaptureSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
-                        .buttonStyle(OpGhostButtonStyle())
                 }
             }
         }

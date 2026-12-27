@@ -8,6 +8,7 @@ struct CommandView: View {
     @StateObject private var speech = SpeechDictation()
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isVoiceCommandSession = false
+    @State private var playbookScrollEdges = PlaybookScrollEdges(left: false, right: true)
     @AppStorage("operator.voiceAutoSpeak") private var autoSpeakVoiceReplies = true
     @FocusState private var composerFocused: Bool
 
@@ -398,6 +399,11 @@ struct CommandView: View {
         .accessibilityValue(level.label)
     }
 
+    private struct PlaybookScrollEdges: Equatable {
+        var left: Bool
+        var right: Bool
+    }
+
     private var playbookStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: OpSpace.sm) {
@@ -431,6 +437,47 @@ struct CommandView: View {
                 }
             }
             .padding(.horizontal, OpSpace.lg)
+        }
+        .onScrollGeometryChange(for: PlaybookScrollEdges.self) { geo in
+            let left = geo.contentOffset.x + geo.contentInsets.leading > 2
+            let right = geo.contentOffset.x + geo.containerSize.width < geo.contentSize.width + geo.contentInsets.trailing - 2
+            return PlaybookScrollEdges(left: left, right: right)
+        } action: { _, next in
+            if playbookScrollEdges != next {
+                playbookScrollEdges = next
+            }
+        }
+        .overlay(alignment: .leading) {
+            if playbookScrollEdges.left {
+                LinearGradient(
+                    stops: [
+                        .init(color: OpTheme.canvas, location: 0),
+                        .init(color: OpTheme.canvas.opacity(0.65), location: 0.45),
+                        .init(color: OpTheme.canvas.opacity(0), location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 28)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if playbookScrollEdges.right {
+                LinearGradient(
+                    stops: [
+                        .init(color: OpTheme.canvas.opacity(0), location: 0),
+                        .init(color: OpTheme.canvas.opacity(0.65), location: 0.55),
+                        .init(color: OpTheme.canvas, location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: OpSpace.hit)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
     }
 
@@ -506,7 +553,13 @@ struct CommandView: View {
                     store.draftText = "Inspect the test suite and CI setup, run checks if safe, and give me a tight summary of status."
                 }
                 OpDivider(inset: 60)
-                starterRow(icon: "hammer.fill", title: "Ship a small focused fix", subtitle: "Switch to Execute mode before sending") {
+                starterRow(
+                    icon: "hammer.fill",
+                    title: "Ship a small focused fix",
+                    subtitle: executing
+                        ? "Runs directly in \(store.selectedWorkspaceLabel) with live logs"
+                        : "Switch to Execute mode before sending"
+                ) {
                     store.agentExecutionMode = "execute"
                     composerFocused = true
                 }

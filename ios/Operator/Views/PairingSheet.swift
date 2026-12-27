@@ -115,7 +115,7 @@ struct PairingSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                        .tint(OpTheme.mint)
                 }
             }
             .fullScreenCover(isPresented: $showQRScanner) {

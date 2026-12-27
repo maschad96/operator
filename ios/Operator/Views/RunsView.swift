@@ -2326,24 +2326,62 @@ private struct ArtifactStripView: View {
     let artifacts: [RunArtifact]
     var onSendAnnotation: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)? = nil
     @State private var selectedIndex: LightboxSelection?
+    @State private var scrollEdges = ScrollEdges(left: false, right: false)
+
+    private struct ScrollEdges: Equatable {
+        var left: Bool
+        var right: Bool
+    }
 
     var body: some View {
+        let hasAnyBefore = artifacts.contains { $0.has_before == true }
         VStack(alignment: .leading, spacing: OpSpace.sm) {
             Label("\(artifacts.count) screenshot\(artifacts.count == 1 ? "" : "s") · Tap to zoom", systemImage: "photo.stack")
                 .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: OpSpace.sm) {
+                HStack(alignment: .top, spacing: OpSpace.md) {
                     ForEach(artifacts) { art in
                         Button {
                             selectedIndex = LightboxSelection(id: art.index)
                             Haptics.tap()
                         } label: {
-                            ArtifactThumbnailView(runID: runID, artifact: art)
+                            ArtifactThumbnailView(
+                                runID: runID,
+                                artifact: art,
+                                reserveBeforeRow: hasAnyBefore
+                            )
                         }
                         .buttonStyle(OpPressStyle())
                         .accessibilityLabel("Open screenshot \(art.name)")
                         .accessibilityValue(art.has_before == true ? "Comparison available" : "")
                     }
+                }
+            }
+            .onScrollGeometryChange(for: ScrollEdges.self) { geo in
+                let left = geo.contentOffset.x + geo.contentInsets.leading > 2
+                let right = geo.contentOffset.x + geo.containerSize.width < geo.contentSize.width + geo.contentInsets.trailing - 2
+                return ScrollEdges(left: left, right: right)
+            } action: { _, next in
+                if scrollEdges != next {
+                    scrollEdges = next
+                }
+            }
+            .overlay(alignment: .leading) {
+                if scrollEdges.left {
+                    LinearGradient(colors: [OpTheme.canvas, OpTheme.canvas.opacity(0)],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 24)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if scrollEdges.right {
+                    LinearGradient(colors: [OpTheme.canvas.opacity(0), OpTheme.canvas],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 32)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
         }
@@ -2360,43 +2398,77 @@ private struct ArtifactStripView: View {
 }
 
 private struct ArtifactThumbnailView: View {
+    @Environment(\.pixelLength) private var pixel
     let runID: String
     let artifact: RunArtifact
+    let reserveBeforeRow: Bool
     @State private var image: UIImage?
     @State private var failed = false
+
+    // Exact 3:2 viewport so two cards fit side-by-side uncropped on 440pt iPhone Pro Max (195 + 12 + 195 = 402 <= 408).
+    private static let cardWidth: CGFloat = 195
+    private static let imageHeight: CGFloat = 130
 
     private var cacheKey: String { "\(runID):\(artifact.index)" }
 
     var body: some View {
-        ZStack {
-            OpTheme.canvasDeep
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill().frame(width: 210, height: 140).clipped()
-            } else if failed {
-                Image(systemName: "photo.badge.exclamationmark").foregroundStyle(OpTheme.muted)
-            } else {
-                ProgressView().tint(OpTheme.mint)
-            }
-            VStack(alignment: .leading) {
-                if artifact.has_before == true {
-                    Text("Before / After")
-                        .font(OpFont.caption).padding(OpSpace.xs)
-                        .background(OpTheme.canvasDeep.opacity(0.82), in: RoundedRectangle(cornerRadius: OpRadius.badge))
-                        .padding(OpSpace.sm)
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                OpTheme.canvasDeep
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: Self.cardWidth, height: Self.imageHeight)
+                } else if failed {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(OpTheme.muted)
+                } else {
+                    ProgressView().tint(OpTheme.mint)
                 }
-                Spacer(minLength: 0)
-                HStack {
-                    Text(artifact.name).opTelemetry().lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(OpFont.caption)
-                }
-                .padding(OpSpace.sm)
-                .background(OpTheme.canvasDeep.opacity(0.82))
             }
-            .foregroundStyle(OpTheme.ink)
+            .frame(width: Self.cardWidth, height: Self.imageHeight)
+            .clipped()
+
+            OpDivider()
+
+            VStack(alignment: .leading, spacing: OpSpace.xs) {
+                HStack(spacing: OpSpace.xs) {
+                    Text(artifact.name)
+                        .opTelemetry()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(OpTheme.ink)
+                    Spacer(minLength: OpSpace.xs)
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
+                        .accessibilityHidden(true)
+                }
+
+                if reserveBeforeRow {
+                    HStack(spacing: OpSpace.xs) {
+                        Image(systemName: "rectangle.split.2x1")
+                            .accessibilityHidden(true)
+                        Text("Before / After")
+                    }
+                    .font(OpFont.caption.weight(.medium))
+                    .foregroundStyle(OpTheme.mint)
+                    .padding(.horizontal, OpSpace.sm)
+                    .padding(.vertical, OpSpace.xxs)
+                    .background(OpSignal.ready.soft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(OpSignal.ready.border, lineWidth: pixel).allowsHitTesting(false))
+                    .opacity(artifact.has_before == true ? 1 : 0)
+                    .accessibilityHidden(artifact.has_before != true)
+                }
+            }
+            .padding(.horizontal, OpSpace.sm)
+            .padding(.vertical, OpSpace.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(OpTheme.rail)
         }
-        .frame(width: 210, height: 140)
+        .frame(width: Self.cardWidth)
         .clipShape(RoundedRectangle(cornerRadius: OpRadius.control, style: .continuous))
+        .opCard(radius: OpRadius.control, stroke: OpTheme.hairline, fill: OpTheme.rail)
         .task(id: cacheKey) {
             if let cached = ArtifactImageCache.shared.image(for: cacheKey) {
                 image = cached
