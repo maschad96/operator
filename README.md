@@ -19,6 +19,59 @@
 
 ---
 
+**Operator combines local Mac models (TensorFold / Ollama), private Tailscale HTTPS, and 1-tap signed iOS build/install/rollback straight to your iPhone** — alongside live dev-server previews with pin annotations, drop-in SwiftUI Hub modules, Action Button Voice OS, and zero third-party relay.
+
+It is an MIT-licensed, forkable codebase (FastAPI + SQLite WAL + SwiftUI) built to run on your own Mac and fit in your pocket.
+
+## 20-Second Flow
+
+Prompt to signed, installed iOS app — recorded directly from the real SwiftUI app against a sample `demo-app` workspace:
+
+<p align="center">
+  <a href="docs/images/demo.mp4">
+    <img src="docs/images/demo.gif" alt="Operator 20-second demo: prompt in Agent EXEC, live BUILD SUCCEEDED stream with screenshots, 1-tap signed install, and rollback history beside operator up QR pairing" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <sub><strong>01 Prompt</strong> (<code>EXEC</code> + <em>Install on phone when done</em>) → <strong>02 Build</strong> (live SSE stream, <code>BUILD SUCCEEDED</code>, screenshot artifacts) → <strong>03 Sign &amp; Push</strong> (<code>Direct push ready</code> → <code>Installed on iPhone</code>) → <strong>04 Shipped</strong> (rollback history + <code>operator up</code> QR pairing) · <a href="docs/images/demo.mp4">Watch full-resolution MP4 (1280×720, 864 KB)</a></sub>
+</p>
+
+## Fast-Path Setup (~2 Minutes)
+
+Try Operator in the **iOS Simulator first** — no Apple Developer signing or Team ID required:
+
+```bash
+# 1. Start the Hub, run diagnostics, and print a pairing QR code (from repo root)
+cd hub && python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/operator up
+
+# 2. Build for the iOS Simulator (unsigned, no Apple Developer account needed)
+cd ../ios && xcodegen generate
+xcodebuild -project Operator.xcodeproj -scheme Operator \
+  -configuration Debug -destination "generic/platform=iOS Simulator" \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+When you are ready for your physical iPhone (1-tap signed installs, Tailscale HTTPS, and Action Button Voice OS), jump to [Quick Start (Humans)](#quick-start-humans) or hand the [Agent Setup Guide](#agent-setup-guide-for-ai-coding-agents) to your coding agent.
+
+## How It Differs from Coding-Only Tools
+
+Coding-only clients like [T3 Code](https://github.com/pingdotgg/t3code) focus on steering coding CLIs across desktop, web, iOS, and Android via store-installed apps. Operator is narrower and Mac-native, built around a different scope:
+
+| Scope | Operator | Coding-only tools (e.g., T3 Code) |
+|---|---|---|
+| **Local Mac LLMs + Vault RAG** | Direct TensorFold / Ollama streaming (vision, playbooks, optional Markdown RAG) alongside `codex`, `claude`, `agy`, `gemini` | Focused on coding CLIs |
+| **Signed mobile builds & rollback** | 1-tap build, sign, `devicectl` push or expiring Ad-Hoc `.ipa`/`.apk` OTA with 5-build rollback history | — |
+| **Visual mobile UI loop** | Expiring dev-server preview proxy, before/after screenshot slider, pin/draw follow-up annotations | — |
+| **Extensible non-coding screens** | Drop Python files into `hub/modules/` to render native SwiftUI dashboards without rebuilding Xcode | — |
+| **Native iOS ergonomics** | Action Button Voice OS (`AppIntents`), Share Sheet extension, Widgets, Live Activities, `Allow`/`Deny` cards | Cross-platform UI |
+| **Network & install** | `127.0.0.1:8787` behind private `tailscale serve` HTTPS (zero third-party relay); Xcode / Simulator build | Desktop, web, iOS, Android (app store install) |
+
+If your priority is cross-platform access with App Store install and no local Mac Hub or Xcode step, a coding-only tool like T3 Code fits that scope cleanly.
+
+---
+
 ## Screenshots
 
 Every screenshot below is captured directly from the open-source SwiftUI app running in the iOS Simulator against sample data.
