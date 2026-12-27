@@ -211,6 +211,7 @@ private struct AgentThreadRowView: View {
 
 struct RunDetailView: View {
     @EnvironmentObject private var store: OperatorStore
+    @EnvironmentObject private var notifications: NotificationManager
     @Environment(\.dismiss) private var dismiss
     @StateObject private var speech = SpeechDictation()
     let initialRun: AgentRun
@@ -226,9 +227,15 @@ struct RunDetailView: View {
     @State private var showLogsSheet = false
     @State private var showCommitSheet = false
     @State private var showIOSInstallSheet = false
+    @State private var showLivePreview = false
     @State private var liveGitState: RepoGitState?
     @State private var liveIOSState: IOSProjectState?
     @State private var isDispatching = false
+    @State private var isReviewBusy = false
+    @State private var isWorktreeBusy = false
+    @State private var confirmMergeWorktree = false
+    @State private var confirmDiscardWorktree = false
+    @State private var lastCreatedPRURL: String?
     @State private var streamTask: Task<Void, Never>?
     @FocusState private var inputFocused: Bool
 
@@ -253,13 +260,33 @@ struct RunDetailView: View {
         return chunks.map(\.text).joined(separator: "\n")
     }
 
+    private var pendingApprovalsForRun: [ApprovalItem] {
+        let runIDs = Set(turns.map(\.id) + [initialRun.id])
+        return notifications.pendingApprovals.filter { runIDs.contains($0.run_id) && $0.status == "pending" }
+    }
+
+    private var lowQuotaProviderForRun: ProviderUsage? {
+        guard let providers = store.usage?.providers else { return nil }
+        let targetProvider = latestRun.agent == "agy" ? "gemini" : latestRun.agent
+        guard let match = providers.first(where: { $0.provider == targetProvider }) else { return nil }
+        let isLow = (match.low_quota == true)
+            || ((match.min_remaining_percent ?? 100) <= 15)
+            || match.buckets.contains(where: { $0.remaining_percent <= 15 })
+        return isLow ? match : nil
+    }
+
+    private var otherReviewAgents: [String] {
+        let others = store.availableAgents.filter { $0 != latestRun.agent }
+        return others.isEmpty ? ["claude", "codex", "gemini"].filter { $0 != latestRun.agent } : others
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 // Compact Agent/Turn + Action header strip (navbar already shows repo_name)
-                let showInstallPill = !latestRun.isActive && (liveIOSState?.is_ios == true)
+                let showInstallPill = !latestRun.isActive && (liveIOSState?.is_ios == true || liveIOSState?.is_mobile == true || liveIOSState?.is_android == true)
                 let showCommitPill = !latestRun.isActive && (liveGitState?.is_git == true) && ((liveGitState?.changed_count ?? 0) > 0)
-                let iosReady = (liveIOSState?.device_connected == true) || (liveIOSState?.ota_capable == true)
+                let iosReady = (liveIOSState?.device_connected == true) || (liveIOSState?.ota_capable == true) || (liveIOSState?.adb_connected == true)
                 let iosActive = liveIOSState?.latest_build?.isActive == true
                 HStack(spacing: 7) {
                     Text(latestRun.agent.uppercased())
@@ -341,6 +368,49 @@ struct RunDetailView: View {
                 .padding(.vertical, 10)
                 .background(OpTheme.surface)
 
+                runActionsStrip
+
+                if !pendingApprovalsForRun.isEmpty {
+                    pendingApprovalsSection
+                }
+
+                if let lowProv = lowQuotaProviderForRun, !latestRun.isActive {
+                    lowQuotaHandoffBanner(for: lowProv)
+                }
+
+                if let prURLStr = lastCreatedPRURL, let prURL = URL(string: prURLStr) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.pull")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(OpTheme.mint)
+                        Text("PR created")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(OpTheme.ink)
+                        Spacer()
+                        Button {
+                            UIApplication.shared.open(prURL)
+                            Haptics.tap()
+                        } label: {
+                            Label("Open PR", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(OpTheme.canvas)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(OpTheme.mint, in: Capsule())
+                        }
+                        Button {
+                            lastCreatedPRURL = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(OpTheme.muted)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(OpTheme.mint.opacity(0.1))
+                }
+
                 Divider().overlay(OpTheme.hairline)
 
                 // Full Multi-Turn Chat History (VStack prevents LazyVStack clipping when keyboard resizes viewport)
@@ -379,6 +449,13 @@ struct RunDetailView: View {
                                         withAnimation(.easeOut(duration: 0.2)) {
                                             proxy.scrollTo(turn.id, anchor: .top)
                                         }
+                                    },
+                                    onAnnotatedFollowup: { prompt, imageBase64, annotations in
+                                        try await sendAnnotatedFollowup(
+                                            prompt: prompt,
+                                            imageBase64: imageBase64,
+                                            annotations: annotations
+                                        )
                                     }
                                 )
                                 .id(turn.id)
@@ -454,6 +531,19 @@ struct RunDetailView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showLivePreview) {
+                LivePreviewSheet(
+                    run: latestRun,
+                    client: store.client,
+                    onSendAnnotation: { prompt, imageBase64, annotations in
+                        try await sendAnnotatedFollowup(
+                            prompt: prompt,
+                            imageBase64: imageBase64,
+                            annotations: annotations
+                        )
+                    }
+                )
+            }
             .sheet(isPresented: $showLogsSheet) {
                 RunLogsSheet(run: latestRun, events: latestEvents)
             }
@@ -466,6 +556,9 @@ struct RunDetailView: View {
             .sheet(isPresented: $showCommitSheet) {
                 CommitSheet(run: latestRun, gitState: liveGitState) { result in
                     liveGitState = nil
+                    if let pr = result.pr_url, !pr.isEmpty {
+                        lastCreatedPRURL = pr
+                    }
                     Task {
                         if let gs = try? await store.client.fetchRunGit(runID: latestRun.id) {
                             liveGitState = gs
@@ -476,7 +569,11 @@ struct RunDetailView: View {
                         await store.refreshRunsAndThreads()
                         await store.refreshProjects(forceRefresh: true)
                     }
-                    if let pushErr = result.push_error, !pushErr.isEmpty {
+                    if let prURL = result.pr_url, !prURL.isEmpty {
+                        store.showToast("Committed & opened PR")
+                    } else if let prErr = result.pr_error, !prErr.isEmpty {
+                        store.showToast("Committed \(result.hash) (PR failed: \(prErr))", isError: true)
+                    } else if let pushErr = result.push_error, !pushErr.isEmpty {
                         store.showToast("Committed \(result.hash) (push failed: \(pushErr))", isError: true)
                     } else if result.pushed {
                         store.showToast("Committed & pushed \(result.hash)")
@@ -486,13 +583,307 @@ struct RunDetailView: View {
                 }
                 .environmentObject(store)
             }
+            .confirmationDialog("Merge Worktree Branch", isPresented: $confirmMergeWorktree, titleVisibility: .visible) {
+                Button("Merge & Clean Up Worktree") {
+                    Task { await performWorktreeMerge(cleanup: true) }
+                }
+                Button("Merge Only (Keep Worktree)") {
+                    Task { await performWorktreeMerge(cleanup: false) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Merge \(latestRun.worktree_branch ?? "worktree branch") back into the base repository.")
+            }
+            .confirmationDialog("Discard Worktree", isPresented: $confirmDiscardWorktree, titleVisibility: .visible) {
+                Button("Discard Worktree", role: .destructive) {
+                    Task { await performWorktreeDiscard() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Remove the isolated worktree for this run? Unmerged worktree changes will be deleted.")
+            }
             .task {
+                notifications.activeRunIdForSuppression = latestRun.id
+                await notifications.refreshPendingApprovals(client: store.client)
                 await loadThreadAndStream()
             }
+            .onChange(of: latestRun.id) { _, newID in
+                notifications.activeRunIdForSuppression = newID
+            }
             .onDisappear {
+                if notifications.activeRunIdForSuppression == latestRun.id {
+                    notifications.activeRunIdForSuppression = nil
+                }
                 streamTask?.cancel()
                 if speech.isRecording { speech.stop() }
             }
+        }
+    }
+
+    // MARK: - R1/R2/R7 Subviews & Helpers
+
+    private var runActionsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    showLivePreview = true
+                    Haptics.tap()
+                } label: {
+                    Label("Live Preview", systemImage: "safari.fill")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(OpTheme.sky)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(OpTheme.sky.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpTheme.sky.opacity(0.35), lineWidth: 1))
+                }
+
+                if !latestRun.isActive && !otherReviewAgents.isEmpty {
+                    Menu {
+                        ForEach(otherReviewAgents, id: \.self) { agent in
+                            Button {
+                                Task { await triggerReview(with: agent) }
+                            } label: {
+                                Label("Review diff with \(agent.uppercased())", systemImage: "checkmark.shield")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isReviewBusy {
+                                ProgressView().controlSize(.mini).tint(OpTheme.mint)
+                            } else {
+                                Image(systemName: "magnifyingglass.circle.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                            }
+                            Text("Review diff")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .foregroundStyle(OpTheme.mint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(OpTheme.mint.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpTheme.mint.opacity(0.32), lineWidth: 1))
+                    }
+                    .disabled(isReviewBusy)
+                }
+
+                if latestRun.is_worktree == true {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(OpTheme.amber)
+                        Text("Worktree: \(latestRun.worktree_branch ?? "op/\(latestRun.id.prefix(6))")")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OpTheme.amber)
+                            .lineLimit(1)
+
+                        if !latestRun.isActive {
+                            Button("Merge") {
+                                confirmMergeWorktree = true
+                                Haptics.tap()
+                            }
+                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(OpTheme.mint, in: Capsule())
+                            .disabled(isWorktreeBusy)
+
+                            Button("Discard") {
+                                confirmDiscardWorktree = true
+                                Haptics.tap()
+                            }
+                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                            .foregroundStyle(OpTheme.crimson)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(OpTheme.crimson.opacity(0.16), in: Capsule())
+                            .disabled(isWorktreeBusy)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(OpTheme.amber.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(OpTheme.amber.opacity(0.32), lineWidth: 1))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+        }
+        .background(OpTheme.canvas)
+    }
+
+    private var pendingApprovalsSection: some View {
+        VStack(spacing: 8) {
+            ForEach(pendingApprovalsForRun) { approval in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(OpTheme.amber)
+                        Text(approval.risk_category.uppercased())
+                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(OpTheme.amber, in: Capsule())
+                        Text(approval.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(OpTheme.ink)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+
+                    if !approval.command_preview.isEmpty {
+                        Text(approval.command_preview)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(OpTheme.amber)
+                            .lineLimit(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(OpTheme.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await store.decideApproval(approvalId: approval.id, decision: "allow") }
+                        } label: {
+                            Label("Allow", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(OpTheme.canvas)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(OpTheme.mint, in: Capsule())
+                        }
+
+                        Button {
+                            Task { await store.decideApproval(approvalId: approval.id, decision: "deny") }
+                        } label: {
+                            Label("Deny", systemImage: "xmark.circle.fill")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(OpTheme.crimson, in: Capsule())
+                        }
+                    }
+                }
+                .padding(12)
+                .opCard(radius: 14, stroke: OpTheme.amber.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(.vertical, 4)
+        .background(OpTheme.surface.opacity(0.65))
+    }
+
+    private func lowQuotaHandoffBanner(for provider: ProviderUsage) -> some View {
+        let fallback = provider.recommended_fallback
+            ?? store.usage?.recommended_fallback
+            ?? otherReviewAgents.first
+            ?? "claude"
+        let pct = Int((provider.min_remaining_percent ?? provider.buckets.map(\.remaining_percent).min() ?? 0).rounded())
+
+        return HStack(spacing: 10) {
+            Image(systemName: "gauge.with.dots.needle.0percent")
+                .foregroundStyle(OpTheme.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(provider.label) quota low (\(pct)% left)")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(OpTheme.ink)
+                Text("Transfer context & diff to \(fallback.uppercased())")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OpTheme.muted)
+            }
+            Spacer()
+            Button {
+                Task { await triggerHandoff(to: fallback) }
+            } label: {
+                Text("Handoff → \(fallback.uppercased())")
+                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                    .foregroundStyle(OpTheme.canvas)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(OpTheme.amber, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(OpTheme.amber.opacity(0.12))
+    }
+
+    private func sendAnnotatedFollowup(
+        prompt: String,
+        imageBase64: String,
+        annotations: [AnnotationPin]
+    ) async throws {
+        let next = try await store.followupAgentRun(
+            runId: latestRun.id,
+            prompt: prompt,
+            mode: "execute",
+            effort: nextEffort,
+            imageBase64: imageBase64,
+            annotations: annotations
+        )
+        turns.append(next)
+        latestEvents = []
+        startStreaming(runID: next.id)
+    }
+
+    private func triggerReview(with targetAgent: String) async {
+        isReviewBusy = true
+        defer { isReviewBusy = false }
+        Haptics.firm()
+        do {
+            let review = try await store.reviewRun(runId: latestRun.id, targetAgent: targetAgent)
+            turns = [review]
+            latestEvents = []
+            startStreaming(runID: review.id)
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func triggerHandoff(to targetAgent: String) async {
+        Haptics.firm()
+        do {
+            let next = try await store.handoffRun(runId: latestRun.id, targetAgent: targetAgent)
+            turns = [next]
+            latestEvents = []
+            startStreaming(runID: next.id)
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func performWorktreeMerge(cleanup: Bool) async {
+        isWorktreeBusy = true
+        defer { isWorktreeBusy = false }
+        do {
+            _ = try await store.mergeWorktree(runId: latestRun.id, cleanup: cleanup)
+            if let gs = try? await store.client.fetchRunGit(runID: latestRun.id) {
+                liveGitState = gs
+            }
+            if let resp = try? await store.client.fetchRunThread(id: latestRun.id) {
+                turns = resp.runs
+            }
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func performWorktreeDiscard() async {
+        isWorktreeBusy = true
+        defer { isWorktreeBusy = false }
+        do {
+            _ = try await store.deleteWorktree(runId: latestRun.id)
+            if let resp = try? await store.client.fetchRunThread(id: latestRun.id) {
+                turns = resp.runs
+            }
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
         }
     }
 
@@ -727,8 +1118,8 @@ struct RunDetailView: View {
         referencedRun = nil
         Haptics.firm()
         do {
-            let next = try await store.client.followupAgentRun(
-                id: latestRun.id,
+            let next = try await store.followupAgentRun(
+                runId: latestRun.id,
                 prompt: p,
                 mode: nextMode,
                 effort: nextEffort,
@@ -737,7 +1128,6 @@ struct RunDetailView: View {
             turns.append(next)
             latestEvents = []
             startStreaming(runID: next.id)
-            await store.refreshRunsAndThreads()
         } catch {
             followupText = p
             store.showToast(error.localizedDescription, isError: true)
@@ -798,6 +1188,16 @@ struct RunDetailView: View {
                             if !self.latestEvents.contains(where: { $0.seq == seq }) {
                                 self.latestEvents.append(RunEvent(seq: seq, kind: evKind, text: text, created_at: ts))
                             }
+                            let currentRun = self.latestRun
+                            NotificationManager.shared.startOrUpdateLiveActivity(
+                                for: currentRun,
+                                phase: currentRun.mode == "execute" ? "Executing" : "Planning",
+                                progress: min(0.92, 0.2 + Double(self.latestEvents.count) * 0.04),
+                                elapsedSeconds: OperatorStore.elapsedSeconds(for: currentRun),
+                                screenshotCount: currentRun.artifacts.count,
+                                dirtyCount: self.liveGitState?.changed_count ?? 0,
+                                lastLine: text
+                            )
                         } else if kind == "done" {
                             Task {
                                 if let resp = try? await store.client.fetchRunThread(id: runID) {
@@ -810,6 +1210,14 @@ struct RunDetailView: View {
                                 if let ios = try? await store.client.fetchRunIOS(runID: runID) {
                                     self.liveIOSState = ios
                                 }
+                                let finishedRun = self.turns.last(where: { $0.id == runID }) ?? self.latestRun
+                                NotificationManager.shared.endLiveActivity(
+                                    runId: runID,
+                                    status: finishedRun.status,
+                                    screenshotCount: finishedRun.artifacts.count,
+                                    dirtyCount: self.liveGitState?.changed_count ?? 0,
+                                    summary: finishedRun.summary
+                                )
                                 await store.refreshRunsAndThreads()
                                 Haptics.success()
                             }
@@ -833,6 +1241,7 @@ private struct TurnChatView: View {
     let onCopy: (String) -> Void
     let onSaveObsidian: (String) -> Void
     let onExecutePlan: () -> Void
+    let onAnnotatedFollowup: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)?
 
     private var displayedOutput: String {
         if let live = liveText, !live.isEmpty { return live }
@@ -894,7 +1303,7 @@ private struct TurnChatView: View {
                 }
 
                 if displayedOutput.isEmpty && turn.isActive {
-                    Text(liveActivity ?? "Thinking on M4 Max…")
+                    Text(liveActivity ?? "Thinking on your Mac…")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(OpTheme.muted)
                 } else if !displayedOutput.isEmpty {
@@ -907,8 +1316,12 @@ private struct TurnChatView: View {
                 }
 
                 if !turn.artifacts.isEmpty {
-                    ArtifactStripView(runID: turn.id, artifacts: turn.artifacts)
-                        .padding(.top, 4)
+                    ArtifactStripView(
+                        runID: turn.id,
+                        artifacts: turn.artifacts,
+                        onSendAnnotation: onAnnotatedFollowup
+                    )
+                    .padding(.top, 4)
                 }
 
                 if !turn.git_status.isEmpty {
@@ -934,7 +1347,7 @@ private struct TurnChatView: View {
                                 .background(OpTheme.elevated, in: Capsule())
                         }
                         Button { onSaveObsidian(displayedOutput) } label: {
-                            Label("Obsidian", systemImage: "tray.and.arrow.down")
+                            Label("Save Note", systemImage: "tray.and.arrow.down")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(OpTheme.muted)
                                 .padding(.horizontal, 9)
@@ -1009,11 +1422,13 @@ private struct IOSInstallSheet: View {
 
     @State private var iosState: IOSProjectState?
     @State private var activeBuild: IOSBuildStatus?
+    @State private var buildHistory: [MobileBuildItem] = []
     @State private var selectedScheme: String = ""
     @State private var configuration: String = "Debug"
     @State private var launchAfterInstall = true
     @State private var isStarting = false
     @State private var isRefreshing = false
+    @State private var reinstallingBuildID: String?
     @State private var errorMessage: String?
     @State private var pollTask: Task<Void, Never>?
 
@@ -1023,13 +1438,23 @@ private struct IOSInstallSheet: View {
         self.onStateUpdated = onStateUpdated
         _iosState = State(initialValue: initialState)
         _activeBuild = State(initialValue: initialState?.latest_build)
+        _buildHistory = State(initialValue: initialState?.builds ?? [])
         _selectedScheme = State(initialValue: initialState?.scheme ?? "")
     }
 
-    private var deviceConnected: Bool { iosState?.device_connected == true }
+    private var isAndroidProject: Bool {
+        (iosState?.is_android == true) && (iosState?.is_ios != true)
+    }
+
+    private var deviceConnected: Bool {
+        isAndroidProject ? (iosState?.adb_connected == true) : (iosState?.device_connected == true)
+    }
     private var otaCapable: Bool { iosState?.ota_capable == true }
     private var hasDistCert: Bool { iosState?.distribution_cert == true }
-    private var canStartBuild: Bool { (deviceConnected || otaCapable) && !isStarting && (activeBuild?.isActive != true) }
+    private var canStartBuild: Bool {
+        let androidCapable = isAndroidProject && (iosState?.is_mobile == true || iosState?.is_android == true)
+        return (deviceConnected || otaCapable || androidCapable) && !isStarting && (activeBuild?.isActive != true)
+    }
 
     var body: some View {
         NavigationStack {
@@ -1040,10 +1465,10 @@ private struct IOSInstallSheet: View {
                             .font(.system(size: 14, weight: .bold, design: .monospaced))
                             .foregroundStyle(OpTheme.ink)
                         Spacer()
-                        Text(iosState?.project_file ?? "iOS Project")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(OpTheme.mint)
-                            .lineLimit(1)
+                        Text(iosState?.project_file ?? (isAndroidProject ? "Android / RN Project" : "iOS Project"))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(OpTheme.mint)
+                        .lineLimit(1)
                     }
 
                     if let schemes = iosState?.schemes, schemes.count > 1 {
@@ -1071,7 +1496,24 @@ private struct IOSInstallSheet: View {
                         }
                     }
 
-                    if deviceConnected {
+                    if isAndroidProject {
+                        HStack {
+                            Text("Platform").foregroundStyle(OpTheme.muted)
+                            Spacer()
+                            Text(iosState?.mobile_platform == "rn" ? "React Native (Android APK)" : "Android (Gradle APK)")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(OpTheme.mint)
+                        }
+                        Picker("Build", selection: $configuration) {
+                            Text("Debug").tag("Debug")
+                            Text("Release").tag("Release")
+                        }
+                        .pickerStyle(.segmented)
+                        if deviceConnected {
+                            Toggle("Launch after install", isOn: $launchAfterInstall)
+                                .tint(OpTheme.mint)
+                        }
+                    } else if deviceConnected {
                         Picker("Build", selection: $configuration) {
                             Text("Debug").tag("Debug")
                             Text("Release").tag("Release")
@@ -1089,7 +1531,7 @@ private struct IOSInstallSheet: View {
                         }
                     }
                 } header: {
-                    Text("iOS Target")
+                    Text(isAndroidProject ? "Android / RN Target" : "iOS Target")
                 }
 
                 Section {
@@ -1098,10 +1540,31 @@ private struct IOSInstallSheet: View {
                             Image(systemName: "cable.connector")
                                 .foregroundStyle(OpTheme.mint)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Direct push ready")
+                                Text(isAndroidProject ? "Direct ADB push ready" : "Direct push ready")
                                     .font(.system(size: 13.5, weight: .bold))
                                     .foregroundStyle(OpTheme.mint)
-                                Text("\(iosState?.device_name ?? "iPhone") reachable via USB/Wi-Fi (devicectl).")
+                                Text(
+                                    isAndroidProject
+                                        ? "\(iosState?.adb_device ?? "Android device") reachable via ADB."
+                                        : "\(iosState?.device_name ?? "iPhone") reachable via USB/Wi-Fi (devicectl)."
+                                )
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(OpTheme.muted)
+                            }
+                        }
+                    } else if isAndroidProject {
+                        HStack(spacing: 10) {
+                            Image(systemName: otaCapable ? "antenna.radiowaves.left.and.right" : "shippingbox.fill")
+                                .foregroundStyle(OpTheme.sky)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(otaCapable ? "Android APK + Tailscale OTA ready" : "Android APK build ready")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(OpTheme.sky)
+                                Text(
+                                    otaCapable
+                                        ? "No ADB device attached. Hub will assemble the .apk, archive it in Build History, and serve an expiring tailnet OTA download link."
+                                        : "No ADB device attached right now. Hub can still assemble and archive the .apk in Build History for direct download or rollback."
+                                )
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(OpTheme.muted)
                             }
@@ -1189,7 +1652,7 @@ private struct IOSInstallSheet: View {
                                 UIApplication.shared.open(url)
                                 Haptics.firm()
                             } label: {
-                                Label("Install on iPhone", systemImage: "arrow.down.circle.fill")
+                                Label(isAndroidProject ? "Download APK" : "Install on iPhone", systemImage: "arrow.down.circle.fill")
                                     .font(.system(size: 15, weight: .bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 6)
@@ -1235,6 +1698,54 @@ private struct IOSInstallSheet: View {
                     }
                 }
 
+                if !buildHistory.isEmpty {
+                    Section {
+                        ForEach(buildHistory.prefix(5)) { item in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text((item.platform ?? "ios").uppercased())
+                                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                                            .foregroundStyle(OpTheme.canvas)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(item.platform == "android" ? OpTheme.mint : OpTheme.sky, in: Capsule())
+                                        Text(item.configuration)
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(OpTheme.ink)
+                                        Text("· \(item.status)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(item.status == "failed" ? OpTheme.crimson : OpTheme.muted)
+                                    }
+                                    Text(item.summary.isEmpty ? "\(item.app_name) (\(item.id.prefix(6)))" : item.summary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(OpTheme.muted)
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                Button {
+                                    Task { await reinstallBuild(item) }
+                                } label: {
+                                    if reinstallingBuildID == item.id {
+                                        ProgressView().controlSize(.mini).tint(OpTheme.mint)
+                                    } else {
+                                        Text("Reinstall")
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(OpTheme.canvas)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(OpTheme.mint, in: Capsule())
+                                    }
+                                }
+                                .disabled(reinstallingBuildID != nil || item.has_artifact == false)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    } header: {
+                        Text("Build History (Last 5)")
+                    }
+                }
+
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -1245,7 +1756,7 @@ private struct IOSInstallSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(OpTheme.canvas)
-            .navigationTitle("Install on iPhone")
+            .navigationTitle(isAndroidProject ? "Install Mobile Build" : "Install on iPhone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -1291,11 +1802,38 @@ private struct IOSInstallSheet: View {
             if activeBuild == nil || st.latest_build?.isActive == true {
                 activeBuild = st.latest_build
             }
+            if let builds = try? await store.client.listMobileBuilds(workspace: run.base_workspace ?? run.workspace, runId: run.id) {
+                buildHistory = builds
+            } else if let stBuilds = st.builds {
+                buildHistory = stBuilds
+            }
             if let b = activeBuild, b.isActive {
                 startPolling(buildID: b.id)
             }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func reinstallBuild(_ build: MobileBuildItem) async {
+        reinstallingBuildID = build.id
+        errorMessage = nil
+        defer { reinstallingBuildID = nil }
+        Haptics.firm()
+        do {
+            let resp = try await store.reinstallBuild(buildId: build.id, launch: launchAfterInstall)
+            activeBuild = resp
+            if resp.isActive {
+                startPolling(buildID: resp.id)
+            } else if resp.status == "ota_ready", let raw = resp.ota_install_url, let url = URL(string: raw) {
+                await UIApplication.shared.open(url)
+            }
+            if let builds = try? await store.client.listMobileBuilds(workspace: run.base_workspace ?? run.workspace, runId: run.id) {
+                buildHistory = builds
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            Haptics.error()
         }
     }
 
@@ -1311,7 +1849,8 @@ private struct IOSInstallSheet: View {
                 runID: run.id,
                 scheme: schemeArg,
                 configuration: cfg,
-                launch: launchAfterInstall
+                launch: launchAfterInstall,
+                platform: iosState?.mobile_platform
             )
             activeBuild = job
             startPolling(buildID: job.id)
@@ -1370,6 +1909,10 @@ private struct CommitSheet: View {
 
     @State private var message = ""
     @State private var pushToOrigin = false
+    @State private var createPR = false
+    @State private var prTitle = ""
+    @State private var baseBranch = ""
+    @State private var expandedDiffPaths: Set<String> = []
     @State private var isDrafting = false
     @State private var isCommitting = false
     @State private var draftSource: String?
@@ -1423,9 +1966,76 @@ private struct CommitSheet: View {
                 Section {
                     Toggle("Push to origin after commit", isOn: $pushToOrigin)
                         .tint(OpTheme.mint)
+
+                    Toggle("Create PR (gh pr create)", isOn: $createPR)
+                        .tint(OpTheme.sky)
+                        .onChange(of: createPR) { _, enabled in
+                            if enabled { pushToOrigin = true }
+                        }
+
+                    if createPR {
+                        TextField("PR title (optional — defaults to commit subject)", text: $prTitle)
+                            .font(.system(size: 13.5))
+                        TextField("Base branch (optional — e.g. main)", text: $baseBranch)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
                 }
 
-                if !files.isEmpty {
+                if let fileDiffs = gitState?.file_diffs, !fileDiffs.isEmpty {
+                    Section {
+                        ForEach(fileDiffs) { diff in
+                            let isExpanded = expandedDiffPaths.contains(diff.path)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        if isExpanded {
+                                            expandedDiffPaths.remove(diff.path)
+                                        } else {
+                                            expandedDiffPaths.insert(diff.path)
+                                        }
+                                    }
+                                    Haptics.tap()
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(diff.status)
+                                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                                            .foregroundStyle(diff.status == "D" ? OpTheme.crimson : (diff.status == "A" || diff.status == "??" ? OpTheme.mint : OpTheme.amber))
+                                            .frame(width: 20)
+                                        Text(diff.path)
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(OpTheme.ink)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("+\(diff.additions)")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(OpTheme.mint)
+                                        Text("-\(diff.deletions)")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(OpTheme.crimson)
+                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(OpTheme.muted)
+                                    }
+                                }
+
+                                if isExpanded {
+                                    if diff.is_binary {
+                                        Text("Binary file changed")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(OpTheme.muted)
+                                    } else {
+                                        UnifiedDiffBlock(unifiedDiff: diff.unified_diff)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    } header: {
+                        Text("Inline Diffs (\(fileDiffs.count))")
+                    }
+                } else if !files.isEmpty {
                     Section {
                         ForEach(files.prefix(25), id: \.self) { f in
                             Text(f)
@@ -1478,6 +2088,9 @@ private struct CommitSheet: View {
                 if let gs = gitState {
                     files = gs.files
                     branch = gs.branch
+                    if let diffs = gs.file_diffs {
+                        expandedDiffPaths = Set(diffs.prefix(2).map(\.path))
+                    }
                 }
                 await loadDraft()
             }
@@ -1508,7 +2121,17 @@ private struct CommitSheet: View {
         errorMessage = nil
         defer { isCommitting = false }
         do {
-            let res = try await store.client.commitRun(runID: run.id, message: msg, push: pushToOrigin)
+            let cleanPRTitle = prTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanBase = baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+            let res = try await store.commitRun(
+                runId: run.id,
+                message: msg,
+                push: pushToOrigin || createPR,
+                createPR: createPR,
+                prTitle: cleanPRTitle.isEmpty ? nil : cleanPRTitle,
+                prBody: nil,
+                baseBranch: cleanBase.isEmpty ? nil : cleanBase
+            )
             Haptics.success()
             onCommitted(res)
             dismiss()
@@ -1516,6 +2139,47 @@ private struct CommitSheet: View {
             errorMessage = error.localizedDescription
             Haptics.error()
         }
+    }
+}
+
+private struct UnifiedDiffBlock: View {
+    let unifiedDiff: String
+
+    private var lines: [String] {
+        Array(unifiedDiff.components(separatedBy: .newlines).prefix(220))
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line.isEmpty ? " " : line)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(lineColor(line))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(lineBackground(line))
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .background(OpTheme.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(OpTheme.hairline, lineWidth: 1))
+    }
+
+    private func lineColor(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return OpTheme.mint }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return OpTheme.crimson }
+        if line.hasPrefix("@@") { return OpTheme.sky }
+        return OpTheme.muted
+    }
+
+    private func lineBackground(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return OpTheme.mint.opacity(0.09) }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return OpTheme.crimson.opacity(0.09) }
+        if line.hasPrefix("@@") { return OpTheme.sky.opacity(0.08) }
+        return Color.clear
     }
 }
 
@@ -1616,6 +2280,7 @@ private struct LightboxSelection: Identifiable {
 private struct ArtifactStripView: View {
     let runID: String
     let artifacts: [RunArtifact]
+    var onSendAnnotation: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)? = nil
     @State private var selectedIndex: LightboxSelection?
 
     var body: some View {
@@ -1638,7 +2303,12 @@ private struct ArtifactStripView: View {
             }
         }
         .fullScreenCover(item: $selectedIndex) { sel in
-            ArtifactLightboxView(runID: runID, artifacts: artifacts, initialIndex: sel.id)
+            ArtifactLightboxView(
+                runID: runID,
+                artifacts: artifacts,
+                initialIndex: sel.id,
+                onSendAnnotation: onSendAnnotation
+            )
         }
     }
 }
@@ -1677,22 +2347,37 @@ private struct ArtifactThumbnailView: View {
                     .background(OpTheme.elevated)
             }
 
-            HStack {
-                Text(artifact.name)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(.black.opacity(0.68), in: Capsule())
+            VStack {
+                if artifact.has_before == true {
+                    HStack {
+                        Text("BEFORE / AFTER")
+                            .font(.system(size: 9, weight: .black, design: .monospaced))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(OpTheme.sky.opacity(0.92), in: Capsule())
+                        Spacer()
+                    }
+                    .padding(7)
+                }
                 Spacer()
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(5)
-                    .background(.black.opacity(0.68), in: Circle())
+                HStack {
+                    Text(artifact.name)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.68), in: Capsule())
+                    Spacer()
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(.black.opacity(0.68), in: Circle())
+                }
+                .padding(7)
             }
-            .padding(7)
         }
         .frame(width: 210, height: 140)
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
@@ -1724,13 +2409,22 @@ private struct ArtifactLightboxView: View {
     @Environment(\.dismiss) private var dismiss
     let runID: String
     let artifacts: [RunArtifact]
+    let onSendAnnotation: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)?
     @State private var currentIndex: Int
     @State private var images: [Int: UIImage] = [:]
     @State private var zoomedPage: Int?
+    @State private var showAnnotate = false
+    @State private var showBeforeAfter = false
 
-    init(runID: String, artifacts: [RunArtifact], initialIndex: Int) {
+    init(
+        runID: String,
+        artifacts: [RunArtifact],
+        initialIndex: Int,
+        onSendAnnotation: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)? = nil
+    ) {
         self.runID = runID
         self.artifacts = artifacts
+        self.onSendAnnotation = onSendAnnotation
         _currentIndex = State(initialValue: initialIndex)
     }
 
@@ -1742,36 +2436,50 @@ private struct ArtifactLightboxView: View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
-            TabView(selection: $currentIndex) {
-                ForEach(artifacts) { art in
-                    ZoomableArtifactPage(
-                        runID: runID,
-                        artifact: art,
-                        loadedImage: images[art.index],
-                        onLoaded: { img in images[art.index] = img },
-                        onZoomChanged: { isZoomed in
-                            if isZoomed {
-                                zoomedPage = art.index
-                            } else if zoomedPage == art.index {
-                                zoomedPage = nil
+            if showBeforeAfter, activeArtifact?.has_before == true {
+                BeforeAfterCompareView(
+                    runId: runID,
+                    artifactIndex: currentIndex,
+                    afterImage: images[currentIndex],
+                    client: HubClient.shared
+                )
+                .padding(.top, 64)
+            } else {
+                TabView(selection: $currentIndex) {
+                    ForEach(artifacts) { art in
+                        ZoomableArtifactPage(
+                            runID: runID,
+                            artifact: art,
+                            loadedImage: images[art.index],
+                            onLoaded: { img in images[art.index] = img },
+                            onZoomChanged: { isZoomed in
+                                if isZoomed {
+                                    zoomedPage = art.index
+                                } else if zoomedPage == art.index {
+                                    zoomedPage = nil
+                                }
                             }
-                        }
-                    )
-                    .tag(art.index)
+                        )
+                        .tag(art.index)
+                    }
                 }
+                .tabViewStyle(.page(indexDisplayMode: artifacts.count > 1 ? .automatic : .never))
+                .scrollDisabled(zoomedPage == currentIndex)
+                .ignoresSafeArea()
             }
-            .tabViewStyle(.page(indexDisplayMode: artifacts.count > 1 ? .automatic : .never))
-            .scrollDisabled(zoomedPage == currentIndex)
-            .ignoresSafeArea()
 
             // Minimalist top HUD bar
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(activeArtifact?.name ?? "Screenshot")
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if artifacts.count > 1 {
+                    if showBeforeAfter {
+                        Text("Drag slider to compare Before / After")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.7))
+                    } else if artifacts.count > 1 {
                         let pos = (artifacts.firstIndex(where: { $0.index == currentIndex }) ?? 0) + 1
                         Text("\(pos) of \(artifacts.count) · pinch or double-tap to zoom")
                             .font(.system(size: 10.5))
@@ -1783,6 +2491,32 @@ private struct ArtifactLightboxView: View {
                     }
                 }
                 Spacer()
+                if activeArtifact?.has_before == true {
+                    Button {
+                        showBeforeAfter.toggle()
+                        Haptics.tap()
+                    } label: {
+                        Label(showBeforeAfter ? "Zoom" : "Before / After", systemImage: "slider.horizontal.below.rectangle")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(showBeforeAfter ? OpTheme.canvas : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(showBeforeAfter ? OpTheme.sky : .white.opacity(0.18), in: Capsule())
+                    }
+                }
+                if images[currentIndex] != nil, onSendAnnotation != nil {
+                    Button {
+                        showAnnotate = true
+                        Haptics.tap()
+                    } label: {
+                        Label("Annotate", systemImage: "pencil.tip.crop.circle")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(OpTheme.mint, in: Capsule())
+                    }
+                }
                 if let img = images[currentIndex] {
                     ShareLink(item: Image(uiImage: img), preview: SharePreview(activeArtifact?.name ?? "Screenshot", image: Image(uiImage: img))) {
                         Image(systemName: "square.and.arrow.up")
@@ -1808,6 +2542,19 @@ private struct ArtifactLightboxView: View {
             .background(
                 LinearGradient(colors: [.black.opacity(0.82), .black.opacity(0)], startPoint: .top, endPoint: .bottom)
             )
+        }
+        .onChange(of: currentIndex) { _, _ in
+            if activeArtifact?.has_before != true {
+                showBeforeAfter = false
+            }
+        }
+        .fullScreenCover(isPresented: $showAnnotate) {
+            if let img = images[currentIndex] {
+                AnnotationCanvasView(baseImage: img, title: "Circle & Send Back") { prompt, b64, pins in
+                    try await onSendAnnotation?(prompt, b64, pins)
+                    dismiss()
+                }
+            }
         }
     }
 }

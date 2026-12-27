@@ -9,10 +9,42 @@ struct PairingSheet: View {
     @State private var testing = false
     @State private var statusText: String?
     @State private var isSuccess = false
+    @State private var showQRScanner = false
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showQRScanner = true
+                        Haptics.tap()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(OpTheme.canvas)
+                                .frame(width: 34, height: 34)
+                                .background(OpTheme.mint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Scan Pairing QR")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(OpTheme.ink)
+                                Text("Run `operator up` on your Mac and point your camera")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(OpTheme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(OpTheme.muted)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .disabled(testing)
+                } header: {
+                    Text("5-Second Setup")
+                }
+
                 Section {
                     TextField("https://your-mac.your-tailnet.ts.net:8787", text: $hubURL)
                         .autocorrectionDisabled()
@@ -70,6 +102,13 @@ struct PairingSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .fullScreenCover(isPresented: $showQRScanner) {
+                QRScannerView { scannedURL, scannedToken in
+                    hubURL = scannedURL
+                    token = scannedToken
+                    Task { await testAndSave() }
+                }
+            }
         }
     }
 
@@ -86,6 +125,7 @@ struct PairingSheet: View {
             isSuccess = true
             statusText = "Connected to Mac Operator Hub."
             Haptics.success()
+            NotificationManager.shared.connectStream(client: store.client)
             await store.bootstrap()
             try? await Task.sleep(for: .milliseconds(500))
             dismiss()

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -13,8 +17,11 @@ from typing import Any
 
 from .config import Settings
 from .db import OperatorDB, utc_now_iso
+from .git_ops import get_repo_git_state
+from .projects import detect_mobile_platform
 from .security import SecurityError, safe_resolve_under
 from .system import FULL_PATH, resolve_binary
+from .worktrees import create_worktree, get_git_exclude_path, has_git_head, is_git_repo, resolve_git_dirs
 
 SAFETY_PREAMBLE = (
     "[OPERATOR SAFETY RULES — ALWAYS OBEY]\n"
@@ -29,7 +36,154 @@ SAFETY_PREAMBLE = (
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _SKIP_IMG_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", ".next", "Pods"}
+_SKIP_BASELINE_DIRS = _SKIP_IMG_DIRS | {"build", "DerivedData", "Assets.xcassets"}
 _IMG_REF_RE = re.compile(r"([A-Za-z0-9_./-]+\.(?:png|jpg|jpeg|webp))", re.IGNORECASE)
+_MAX_ANNOTATION_BYTES = 8 * 1024 * 1024
+_MAX_BASELINE_FILES = 20
+_MAX_BASELINE_FILE_BYTES = 5 * 1024 * 1024
+
+_RISKY_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("push", "Git Push / Force Push", re.compile(r"\bgit\s+push\b|\bforce[\s-]push\b|\bgh\s+pr\s+merge\b", re.IGNORECASE)),
+    ("delete", "Destructive Delete", re.compile(r"\brm\s+-[a-z]*[rf]{2}|\bshutil\.rmtree\b|\bdrop\s+database\b|\btruncate\s+table\b|\bdelete\s+(?:branch|all|prod)\b", re.IGNORECASE)),
+    ("deploy", "Production Deploy", re.compile(r"\bvercel\s+--prod\b|\bfly\s+deploy\b|\bwrangler\s+deploy\b|\brailway\s+up\b|\bprod(?:uction)?\s+deploy\b|\bterraform\s+apply\b", re.IGNORECASE)),
+    ("migration", "Database Migration", re.compile(r"\balembic\s+upgrade\b|\bprisma\s+migrate\b|\bdb:migrate\b|\bdrop\s+table\b|\bschema\s+migration\b", re.IGNORECASE)),
+)
+
+
+def detect_risky_intent(text: str) -> tuple[str, str] | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for category, title, pat in _RISKY_PATTERNS:
+        if pat.search(raw):
+            return category, title
+    return None
+
+
+def _is_preview_baseline_path(rel_path: Path) -> bool:
+    parts = rel_path.parts
+    if any(part in _SKIP_BASELINE_DIRS for part in parts):
+        return False
+    if len(parts) == 1:
+        return True
+    lowered = [p.lower() for p in parts[:-1]]
+    if any(p in ("previews", "screenshots") for p in lowered):
+        return True
+    if len(lowered) >= 2 and lowered[0] == "docs" and lowered[1] == "images":
+        return True
+    return False
+
+
+def capture_preview_baselines(workspace: Path) -> dict[str, bytes]:
+    """Capture pre-run image bytes only for preview/screenshot paths (capped at 20 files / 5MB each)."""
+    baselines: dict[str, bytes] = {}
+    if not workspace.exists():
+        return baselines
+    ws_resolved = workspace.resolve()
+    try:
+        for root, dirs, files in os.walk(ws_resolved):
+            dirs[:] = [d for d in dirs if d not in _SKIP_BASELINE_DIRS]
+            rel_dir = Path(root).relative_to(ws_resolved)
+            if len(rel_dir.parts) >= 4:
+                dirs[:] = []
+            for fname in sorted(files):
+                p = Path(root) / fname
+                if p.suffix.lower() not in _IMAGE_EXTS:
+                    continue
+                rel = p.relative_to(ws_resolved)
+                if not _is_preview_baseline_path(rel):
+                    continue
+                try:
+                    st = p.stat()
+                    if 0 < st.st_size <= _MAX_BASELINE_FILE_BYTES:
+                        baselines[str(p.resolve())] = p.read_bytes()
+                except OSError:
+                    continue
+                if len(baselines) >= _MAX_BASELINE_FILES:
+                    return baselines
+    except OSError:
+        pass
+    return baselines
+
+
+def get_artifact_before_path(baselines_dir: Path, run_id: str, index: int) -> Path | None:
+    run_dir = (baselines_dir / run_id).resolve()
+    if not run_dir.is_relative_to(baselines_dir.resolve()) or not run_dir.is_dir():
+        return None
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        cand = safe_resolve_under([baselines_dir], run_dir / f"{index}.{ext}")
+        if cand.is_file():
+            return cand
+    return None
+
+
+def save_visual_annotation(
+    workspace: Path,
+    run_id: str,
+    image_base64: str | None,
+    annotations: list[dict[str, Any]] | None = None,
+) -> tuple[Path | None, str]:
+    """Decode optional annotation PNG into <ws>/.operator/annotations/, exclude .operator/ in git, and format prompt note."""
+    ws_resolved = workspace.resolve()
+    rel_img_path: str | None = None
+    saved_path: Path | None = None
+
+    if image_base64 and image_base64.strip():
+        raw_b64 = image_base64.strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        try:
+            img_bytes = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 image payload for visual annotation.") from exc
+        if len(img_bytes) == 0:
+            raise ValueError("Annotation image payload is empty.")
+        if len(img_bytes) > _MAX_ANNOTATION_BYTES:
+            raise ValueError("Annotation image exceeds 8MB limit.")
+
+        ann_dir = safe_resolve_under([ws_resolved], ws_resolved / ".operator" / "annotations")
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        ts = int(time.time())
+        fname = f"{re.sub(r'[^A-Za-z0-9_-]+', '', run_id) or 'run'}-{ts}.png"
+        target = safe_resolve_under([ws_resolved], ann_dir / fname)
+        target.write_bytes(img_bytes)
+        saved_path = target
+        rel_img_path = str(target.relative_to(ws_resolved))
+
+        # Idempotently exclude .operator/ in git info/exclude (works in normal repos and worktrees)
+        exclude_path = get_git_exclude_path(ws_resolved)
+        if exclude_path is not None:
+            try:
+                exclude_path.parent.mkdir(parents=True, exist_ok=True)
+                existing = exclude_path.read_text(encoding="utf-8", errors="ignore") if exclude_path.is_file() else ""
+                lines = [ln.strip() for ln in existing.splitlines()]
+                if ".operator/" not in lines and ".operator" not in lines:
+                    prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+                    exclude_path.write_text(existing + prefix + ".operator/\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    note_lines: list[str] = []
+    if rel_img_path:
+        note_lines.append(f"[Visual Annotation Attached: {rel_img_path}]")
+        note_lines.append("Inspect the annotated screenshot file above directly to see circled/marked UI regions.")
+    if annotations:
+        note_lines.append("Annotation pins (normalized 0..1 coordinates):")
+        for idx, pin in enumerate(annotations[:24], start=1):
+            if not isinstance(pin, dict):
+                continue
+            px = pin.get("x", 0)
+            py = pin.get("y", 0)
+            label = str(pin.get("label") or f"Pin {idx}").strip()
+            note = str(pin.get("note") or "").strip()
+            try:
+                coord_s = f"x={float(px):.3f}, y={float(py):.3f}"
+            except (TypeError, ValueError):
+                coord_s = f"x={px}, y={py}"
+            detail = f" — {note}" if note else ""
+            note_lines.append(f"  #{idx} [{label}] ({coord_s}){detail}")
+
+    return saved_path, "\n".join(note_lines).strip()
 
 
 def snapshot_workspace_images(workspace: Path) -> dict[str, float]:
@@ -65,6 +219,11 @@ def collect_run_artifacts(
     before_snap: dict[str, float],
     output_text: str,
     limit: int = 12,
+    *,
+    run_id: str | None = None,
+    baselines: dict[str, bytes] | None = None,
+    baselines_dir: Path | None = None,
+    prior_runs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     ws_resolved = workspace.resolve()
     after_snap = snapshot_workspace_images(ws_resolved)
@@ -89,7 +248,13 @@ def collect_run_artifacts(
         if path_str in seen:
             continue
         prev = before_snap.get(path_str)
-        if prev is None or mtime > prev + 0.01:
+        content_changed = False
+        if prev is not None and baselines and path_str in baselines:
+            try:
+                content_changed = Path(path_str).read_bytes() != baselines[path_str]
+            except OSError:
+                content_changed = False
+        if prev is None or mtime > prev + 0.01 or content_changed:
             changed.append((mtime, Path(path_str)))
     changed.sort(key=lambda item: item[0], reverse=True)
     for _, p in changed:
@@ -98,6 +263,22 @@ def collect_run_artifacts(
             seen.add(key)
             chosen.append(p)
 
+    # Index prior turns' artifacts for stem/name fallback pairing
+    prior_entries: list[tuple[str, int, Path, dict[str, Any]]] = []
+    if prior_runs:
+        for pr in reversed(prior_runs):
+            pr_id = str(pr.get("id") or "")
+            if not pr_id or pr_id == run_id:
+                continue
+            pr_ws = Path(str(pr.get("workspace") or "")).resolve() if pr.get("workspace") else ws_resolved
+            try:
+                pr_arts = json.loads(pr.get("artifacts_json") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                pr_arts = []
+            for a in pr_arts:
+                if isinstance(a, dict) and a.get("path"):
+                    prior_entries.append((pr_id, int(a.get("index", 0)), pr_ws, a))
+
     artifacts: list[dict[str, Any]] = []
     for idx, p in enumerate(chosen[:limit]):
         try:
@@ -105,16 +286,73 @@ def collect_run_artifacts(
             if st.st_size <= 0 or st.st_size > 15 * 1024 * 1024:
                 continue
             rel = str(p.relative_to(ws_resolved))
-            artifacts.append(
-                {
-                    "index": idx,
-                    "name": p.name,
-                    "path": rel,
-                    "size_bytes": int(st.st_size),
-                    "ext": p.suffix.lower().lstrip("."),
-                }
-            )
-        except (OSError, ValueError):
+            item: dict[str, Any] = {
+                "index": idx,
+                "name": p.name,
+                "path": rel,
+                "size_bytes": int(st.st_size),
+                "ext": p.suffix.lower().lstrip("."),
+            }
+
+            if run_id and baselines_dir:
+                p_key = str(p.resolve())
+                before_bytes: bytes | None = None
+                before_run_id: str | None = None
+                before_idx: int | None = None
+                before_ext = p.suffix.lower()
+
+                if baselines and p_key in baselines:
+                    try:
+                        current_bytes = p.read_bytes()
+                        if current_bytes != baselines[p_key]:
+                            before_bytes = baselines[p_key]
+                            before_run_id = run_id
+                            before_idx = idx
+                    except OSError:
+                        pass
+
+                if before_bytes is None and prior_entries:
+                    p_stem = p.stem.lower()
+                    matched_prior = next(
+                        (
+                            pe
+                            for pe in prior_entries
+                            if pe[3].get("path") == rel
+                            or str(pe[3].get("name") or "").lower() == p.name.lower()
+                            or Path(str(pe[3].get("name") or "")).stem.lower() == p_stem
+                        ),
+                        None,
+                    )
+                    if matched_prior:
+                        pr_id, pr_idx, pr_ws, pr_art = matched_prior
+                        # Prefer the prior turn's own baseline if it was overwritten, else its saved file
+                        pr_cand = get_artifact_before_path(baselines_dir, pr_id, pr_idx)
+                        if not pr_cand:
+                            cand_ws_file = (pr_ws / str(pr_art["path"])).resolve()
+                            if cand_ws_file.is_file() and cand_ws_file != p.resolve():
+                                pr_cand = cand_ws_file
+                        if pr_cand and pr_cand.is_file():
+                            try:
+                                bdata = pr_cand.read_bytes()
+                                if bdata != p.read_bytes():
+                                    before_bytes = bdata
+                                    before_run_id = pr_id
+                                    before_idx = pr_idx
+                                    before_ext = pr_cand.suffix.lower() or before_ext
+                            except OSError:
+                                pass
+
+                if before_bytes is not None and before_run_id is not None and before_idx is not None:
+                    dest_dir = safe_resolve_under([baselines_dir], baselines_dir / run_id)
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest_file = safe_resolve_under([baselines_dir], dest_dir / f"{idx}{before_ext}")
+                    dest_file.write_bytes(before_bytes)
+                    item["has_before"] = True
+                    item["before_run_id"] = before_run_id
+                    item["before_index"] = before_idx
+
+            artifacts.append(item)
+        except (OSError, ValueError, SecurityError):
             continue
     return artifacts
 
@@ -139,7 +377,7 @@ def build_agent_command(
     safe_mode = "execute" if mode == "execute" else "plan"
     safe_effort = normalize_effort(effort)
     full_prompt = SAFETY_PREAMBLE + prompt.strip()
-    is_git = (workspace / ".git").exists()
+    is_git = is_git_repo(workspace)
 
     if agent == "claude":
         perm = "acceptEdits" if safe_mode == "execute" else "plan"
@@ -174,12 +412,12 @@ def build_agent_command(
             "-c",
             "sandbox_workspace_write.network_access=true",
         )
-        git_dir = str((workspace / ".git").resolve())
+        git_dirs = resolve_git_dirs(workspace) if is_git else []
         if resume_session_id:
             if safe_mode == "execute":
                 resume_mode_args = [
                     *exec_sandbox_args,
-                    *(["-c", f"sandbox_workspace_write.writable_roots={json.dumps([git_dir])}"] if is_git else []),
+                    *(["-c", f"sandbox_workspace_write.writable_roots={json.dumps(git_dirs)}"] if git_dirs else []),
                 ]
             else:
                 resume_mode_args = list(plan_net_args)
@@ -199,12 +437,15 @@ def build_agent_command(
             cmd.extend([resume_session_id, full_prompt])
             return cmd
         if safe_mode == "execute":
+            add_dir_args: list[str] = []
+            for gd in git_dirs:
+                add_dir_args.extend(["--add-dir", gd])
             mode_args = [
                 "-s",
                 "workspace-write",
                 "-c",
                 "sandbox_workspace_write.network_access=true",
-                *(["--add-dir", git_dir] if is_git else []),
+                *add_dir_args,
             ]
         else:
             mode_args = list(plan_net_args)
@@ -470,13 +711,31 @@ def _git_status_summary(workspace: Path) -> str:
 
 
 class AgentRunner:
-    def __init__(self, settings: Settings, db: OperatorDB) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: OperatorDB,
+        notifier: Any = None,
+        ios_deployer: Any = None,
+    ) -> None:
         self.settings = settings
         self.db = db
+        self.notifier = notifier
+        self.ios_deployer = ios_deployer
+        self.baselines_dir = (settings.db_path.parent / "run_baselines").resolve()
+        self.baselines_dir.mkdir(parents=True, exist_ok=True)
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         self._stopped_ids: set[str] = set()
+        self._approval_events: dict[str, asyncio.Event] = {}
+        self._approval_run_map: dict[str, str] = {}
+
+    def set_notifier(self, notifier: Any) -> None:
+        self.notifier = notifier
+
+    def set_ios_deployer(self, ios_deployer: Any) -> None:
+        self.ios_deployer = ios_deployer
 
     def active_count(self) -> int:
         return sum(1 for t in self._tasks.values() if not t.done())
@@ -489,7 +748,8 @@ class AgentRunner:
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
             candidate = Path.home() / "dev" / raw
-        resolved = safe_resolve_under(self.settings.allowed_roots, candidate)
+        roots = (*self.settings.allowed_roots, self.settings.scratch_dir.resolve())
+        resolved = safe_resolve_under(roots, candidate)
         if not resolved.exists() or not resolved.is_dir():
             raise SecurityError(f"Workspace does not exist: {resolved}")
         return resolved
@@ -510,6 +770,108 @@ class AgentRunner:
             except asyncio.QueueFull:
                 pass
 
+    async def _emit_notification(self, event_type: str, payload: dict[str, Any]) -> None:
+        if not self.notifier:
+            return
+        try:
+            fn = getattr(self.notifier, "emit_event", None) or getattr(self.notifier, "emit", None)
+            if fn:
+                res = fn(event_type, payload)
+                if asyncio.iscoroutine(res):
+                    await res
+        except Exception:
+            pass
+
+    async def create_manual_approval(
+        self,
+        run_id: str,
+        risk_category: str,
+        title: str,
+        command_preview: str,
+    ) -> dict[str, Any]:
+        if risk_category not in ("push", "delete", "deploy", "migration"):
+            raise ValueError("risk_category must be one of: push, delete, deploy, migration.")
+        approval_id = uuid.uuid4().hex[:12]
+        row = self.db.create_approval(approval_id, run_id, risk_category, title, command_preview)
+        ev = asyncio.Event()
+        self._approval_events[approval_id] = ev
+        self._approval_run_map[approval_id] = run_id
+        await self._emit_notification(
+            "approval_required",
+            {
+                "approval_id": approval_id,
+                "run_id": run_id,
+                "risk_category": risk_category,
+                "title": title,
+                "command_preview": command_preview[:400],
+            },
+        )
+        return row
+
+    async def request_approval(
+        self,
+        run_id: str,
+        risk_category: str,
+        title: str,
+        command_preview: str,
+        timeout_seconds: float = 900.0,
+    ) -> str:
+        approval_id = uuid.uuid4().hex[:12]
+        self.db.create_approval(approval_id, run_id, risk_category, title, command_preview)
+        ev = asyncio.Event()
+        self._approval_events[approval_id] = ev
+        self._approval_run_map[approval_id] = run_id
+        await self._emit_notification(
+            "approval_required",
+            {
+                "approval_id": approval_id,
+                "run_id": run_id,
+                "risk_category": risk_category,
+                "title": title,
+                "command_preview": command_preview[:400],
+            },
+        )
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            self.db.decide_approval(approval_id, "expired")
+            await self._emit_notification(
+                "approval_resolved",
+                {"approval_id": approval_id, "run_id": run_id, "decision": "expired"},
+            )
+            return "expired"
+        finally:
+            self._approval_events.pop(approval_id, None)
+            self._approval_run_map.pop(approval_id, None)
+
+        row = self.db.get_approval(approval_id)
+        return str(row["status"]) if row else "denied"
+
+    async def decide_approval(self, approval_id: str, decision: str) -> dict[str, Any] | None:
+        norm = (decision or "").strip().lower()
+        if norm in ("allow", "allowed"):
+            target_status = "allowed"
+        elif norm in ("deny", "denied"):
+            target_status = "denied"
+        else:
+            raise ValueError("Decision must be 'allow' or 'deny'.")
+        row = self.db.decide_approval(approval_id, target_status)
+        if not row:
+            return None
+        ev = self._approval_events.pop(approval_id, None)
+        self._approval_run_map.pop(approval_id, None)
+        if ev:
+            ev.set()
+        await self._emit_notification(
+            "approval_resolved",
+            {
+                "approval_id": approval_id,
+                "run_id": row["run_id"],
+                "decision": row["status"],
+            },
+        )
+        return row
+
     async def start_run(
         self,
         agent: str,
@@ -519,6 +881,12 @@ class AgentRunner:
         parent_run_id: str | None = None,
         effort: str = "medium",
         reference_run_id: str | None = None,
+        auto_deploy: bool = False,
+        require_approval_for_risky: bool = False,
+        image_base64: str | None = None,
+        annotations: list[dict[str, Any]] | None = None,
+        review_of_run_id: str | None = None,
+        handoff_from_run_id: str | None = None,
     ) -> dict[str, Any]:
         agent = agent.strip().lower()
         if agent not in ("claude", "codex", "agy", "gemini"):
@@ -536,13 +904,34 @@ class AgentRunner:
         resume_session_id: str | None = None
         effective_prompt = prompt.strip()
 
+        base_workspace: str | None = None
+        worktree_path: str | None = None
+        worktree_branch: str | None = None
+        is_worktree = 0
+
         if parent_run_id:
             parent = self.db.get_run(parent_run_id)
             if parent:
                 root_run_id = self.db.get_run_root_id(parent_run_id)
                 chain = self.db.get_run_chain(parent_run_id)
+                # Preserve existing isolated worktree across followups / handoffs
+                p_wt = parent.get("worktree_path")
+                if p_wt and Path(str(p_wt)).is_dir():
+                    ws = Path(str(p_wt)).resolve()
+                    base_workspace = parent.get("base_workspace")
+                    worktree_path = str(ws)
+                    worktree_branch = parent.get("worktree_branch")
+                    is_worktree = 1
+                    if base_workspace:
+                        repo_name = Path(str(base_workspace)).name
+                    elif parent.get("repo_name"):
+                        repo_name = str(parent["repo_name"])
+                elif parent.get("base_workspace"):
+                    base_workspace = parent.get("base_workspace")
+                    repo_name = Path(str(base_workspace)).name
+
                 # Prefer native session resume if latest turn in same agent has a real session_id
-                if parent.get("agent") == agent and parent.get("session_id"):
+                if parent.get("agent") == agent and parent.get("session_id") and not handoff_from_run_id:
                     resume_session_id = str(parent["session_id"])
                     if parent.get("mode") != safe_mode:
                         mode_note = (
@@ -551,7 +940,7 @@ class AgentRunner:
                             else "[Mode switched to PLAN — read-only inspection and planning only.]\n\n"
                         )
                         effective_prompt = mode_note + prompt.strip()
-                else:
+                elif not handoff_from_run_id:
                     # Replay full multi-turn conversation history when resuming older runs without session_id
                     history_blocks: list[str] = []
                     for idx, turn in enumerate(chain[-6:], start=1):
@@ -565,6 +954,27 @@ class AgentRunner:
                         + f"\n\n[Current turn mode: {safe_mode.upper()}]\n"
                         + f"Follow-up request:\n{prompt.strip()}"
                     )
+        else:
+            # R7: Automatic isolated Git worktree ONLY when >=1 OTHER active execute run targets the same repo
+            if safe_mode == "execute" and not review_of_run_id:
+                base_ws = ws.resolve()
+                if (
+                    base_ws != self.settings.scratch_dir.resolve()
+                    and is_git_repo(base_ws)
+                    and has_git_head(base_ws)
+                ):
+                    other_active = self.db.count_other_active_execute_runs(
+                        str(base_ws),
+                        exclude_root_run_id=root_run_id,
+                    )
+                    if other_active >= 1:
+                        wt = await asyncio.to_thread(create_worktree, base_ws, self.settings.scratch_dir, run_id)
+                        ws = Path(wt["worktree_path"]).resolve()
+                        base_workspace = wt["base_workspace"]
+                        worktree_path = wt["worktree_path"]
+                        worktree_branch = wt["worktree_branch"]
+                        is_worktree = 1
+                        repo_name = base_ws.name
 
         if reference_run_id:
             ref = self.db.get_run(reference_run_id)
@@ -578,6 +988,17 @@ class AgentRunner:
                     f"---\n{effective_prompt}"
                 )
 
+        if image_base64 or annotations:
+            _saved_ann, ann_note = await asyncio.to_thread(
+                save_visual_annotation,
+                ws,
+                run_id,
+                image_base64,
+                annotations,
+            )
+            if ann_note:
+                effective_prompt = f"{ann_note}\n\n---\n{effective_prompt}"
+
         run_row = self.db.create_run(
             run_id=run_id,
             agent=agent,
@@ -588,6 +1009,13 @@ class AgentRunner:
             parent_run_id=parent_run_id,
             root_run_id=root_run_id,
             effort=safe_effort,
+            base_workspace=base_workspace,
+            worktree_path=worktree_path,
+            worktree_branch=worktree_branch,
+            is_worktree=is_worktree,
+            auto_deploy=1 if auto_deploy else 0,
+            review_of_run_id=review_of_run_id,
+            handoff_from_run_id=handoff_from_run_id,
         )
         cmd = build_agent_command(
             agent,
@@ -598,9 +1026,149 @@ class AgentRunner:
             resume_session_id=resume_session_id,
             effort=safe_effort,
         )
-        task = asyncio.create_task(self._execute(run_id, agent, ws, cmd, resume_session_id))
+        task = asyncio.create_task(
+            self._execute(
+                run_id,
+                agent,
+                ws,
+                cmd,
+                resume_session_id,
+                safe_mode=safe_mode,
+                repo_name=repo_name,
+                raw_prompt=prompt.strip(),
+                auto_deploy=bool(auto_deploy),
+                require_approval_for_risky=bool(require_approval_for_risky),
+            )
+        )
         self._tasks[run_id] = task
         return run_row
+
+    def _resolve_run_active_workspace(self, run: dict[str, Any]) -> str:
+        wt = run.get("worktree_path")
+        if wt and Path(str(wt)).is_dir():
+            return str(wt)
+        ws = run.get("workspace")
+        if ws and Path(str(ws)).is_dir():
+            return str(ws)
+        base_ws = run.get("base_workspace")
+        if base_ws and Path(str(base_ws)).is_dir():
+            return str(base_ws)
+        return str(ws or self.settings.scratch_dir.resolve())
+
+    async def followup_run(
+        self,
+        run_id: str,
+        prompt: str,
+        mode: str | None = None,
+        effort: str | None = None,
+        reference_run_id: str | None = None,
+        image_base64: str | None = None,
+        annotations: list[dict[str, Any]] | None = None,
+        auto_deploy: bool = False,
+        require_approval_for_risky: bool = False,
+    ) -> dict[str, Any]:
+        parent = self.db.get_run(run_id)
+        if not parent:
+            raise ValueError("Parent run not found")
+        target_ws = self._resolve_run_active_workspace(parent)
+        return await self.start_run(
+            agent=parent["agent"],
+            prompt=prompt,
+            workspace=target_ws,
+            mode=mode or parent["mode"],
+            parent_run_id=run_id,
+            effort=effort or parent.get("effort") or "medium",
+            reference_run_id=reference_run_id,
+            auto_deploy=auto_deploy,
+            require_approval_for_risky=require_approval_for_risky,
+            image_base64=image_base64,
+            annotations=annotations,
+        )
+
+    async def review_run(
+        self,
+        run_id: str,
+        target_agent: str | None = None,
+        effort: str = "medium",
+    ) -> dict[str, Any]:
+        orig = self.db.get_run(run_id)
+        if not orig:
+            raise ValueError("Run not found")
+
+        chosen_agent = (target_agent or "").strip().lower()
+        if not chosen_agent:
+            candidates = [a for a in ("claude", "codex", "gemini", "agy") if a != orig["agent"] and resolve_binary(a)]
+            chosen_agent = candidates[0] if candidates else orig["agent"]
+
+        raw_ws = self._resolve_run_active_workspace(orig)
+        ws = self.resolve_workspace(raw_ws)
+        git_state = await asyncio.to_thread(get_repo_git_state, ws)
+
+        files_s = "\n".join(git_state.get("files") or [])[:1500] or "(no dirty files)"
+        diff_s = str(git_state.get("diff_excerpt") or "")[:6000] or "(no uncommitted diff)"
+        orig_out = str(orig.get("output") or orig.get("summary") or "")[-2500:]
+        review_prompt = (
+            f"Perform a concise, read-only code & diff review of work done by {orig['agent']} (run {run_id}).\n"
+            f"Original task: {str(orig.get('prompt') or '')[:800]}\n\n"
+            f"Agent summary/output:\n{orig_out}\n\n"
+            f"Changed files:\n{files_s}\n\n"
+            f"Git diff excerpt:\n{diff_s}\n\n"
+            "List any bugs, edge cases, security issues, missing tests, or regressions concisely."
+        )
+        return await self.start_run(
+            agent=chosen_agent,
+            prompt=review_prompt,
+            workspace=str(ws),
+            mode="plan",
+            effort=effort,
+            review_of_run_id=run_id,
+        )
+
+    async def handoff_run(
+        self,
+        run_id: str,
+        target_agent: str,
+        prompt: str | None = None,
+        mode: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        orig = self.db.get_run(run_id)
+        if not orig:
+            raise ValueError("Run not found")
+
+        chosen_agent = (target_agent or "").strip().lower()
+        if chosen_agent not in ("claude", "codex", "agy", "gemini"):
+            raise ValueError("Agent must be one of: claude, codex, agy, gemini.")
+
+        raw_ws = self._resolve_run_active_workspace(orig)
+        ws = self.resolve_workspace(raw_ws)
+        chain = self.db.get_run_chain(run_id)
+        git_state = await asyncio.to_thread(get_repo_git_state, ws)
+
+        history_blocks: list[str] = []
+        for idx, turn in enumerate(chain[-6:], start=1):
+            t_mode = str(turn.get("mode") or "plan").upper()
+            t_prompt = str(turn.get("prompt") or "")[:900]
+            t_out = str(turn.get("output") or turn.get("summary") or "")[-1800:]
+            history_blocks.append(f"Turn {idx} ({turn.get('agent')}, {t_mode}): {t_prompt}\nResult: {t_out}")
+
+        diff_s = str(git_state.get("diff_excerpt") or "")[:4000]
+        extra = (prompt or "").strip() or "Continue and complete the remaining work cleanly."
+        handoff_prompt = (
+            f"[Quota / Context Handoff from {orig['agent']} (run {run_id})]\n"
+            + "\n\n".join(history_blocks)
+            + (f"\n\n[Current workspace diff excerpt]\n{diff_s}" if diff_s else "")
+            + f"\n\n[Next instruction]\n{extra}"
+        )
+        return await self.start_run(
+            agent=chosen_agent,
+            prompt=handoff_prompt,
+            workspace=str(ws),
+            mode=mode or orig.get("mode") or "execute",
+            parent_run_id=run_id,
+            effort=effort or orig.get("effort") or "medium",
+            handoff_from_run_id=run_id,
+        )
 
     async def _execute(
         self,
@@ -609,6 +1177,12 @@ class AgentRunner:
         ws: Path,
         cmd: list[str],
         initial_session_id: str | None = None,
+        *,
+        safe_mode: str = "plan",
+        repo_name: str = "",
+        raw_prompt: str = "",
+        auto_deploy: bool = False,
+        require_approval_for_risky: bool = False,
     ) -> None:
         seq = 0
         collected: list[str] = []
@@ -621,8 +1195,51 @@ class AgentRunner:
         _hydrate_shell_env(env, agent)
 
         seq += 1
-        self._emit(run_id, seq, "status", f"Started {agent} in {ws.name}")
+        self._emit(run_id, seq, "status", f"Started {agent} in {repo_name or ws.name}")
+        await self._emit_notification(
+            "run_started",
+            {"run_id": run_id, "agent": agent, "repo_name": repo_name or ws.name, "mode": safe_mode},
+        )
+
+        # R2: Deadlock-free risky step approval gate
+        if require_approval_for_risky and safe_mode == "execute":
+            risky = detect_risky_intent(raw_prompt)
+            if risky:
+                cat, title = risky
+                seq += 1
+                self._emit(run_id, seq, "status", f"Waiting for approval ({cat}: {title})…")
+                decision = await self.request_approval(run_id, cat, title, raw_prompt[:400])
+                if decision != "allowed":
+                    status = "stopped" if (run_id in self._stopped_ids or decision == "expired") else "failed"
+                    err_msg = f"Action {decision}: {title}"
+                    self.db.update_run(
+                        run_id,
+                        status=status,
+                        error=err_msg,
+                        summary=err_msg,
+                        finished_at=utc_now_iso(),
+                    )
+                    seq += 1
+                    self._emit(run_id, seq, "status", f"Run {status} ({err_msg})")
+                    await self._emit_notification(
+                        "run_completed",
+                        {
+                            "run_id": run_id,
+                            "agent": agent,
+                            "repo_name": repo_name or ws.name,
+                            "status": status,
+                            "summary": err_msg,
+                            "screenshot_count": 0,
+                            "dirty_count": 0,
+                        },
+                    )
+                    self._notify_done(run_id, status)
+                    self._stopped_ids.discard(run_id)
+                    self._tasks.pop(run_id, None)
+                    return
+
         before_images = await asyncio.to_thread(snapshot_workspace_images, ws)
+        baselines = await asyncio.to_thread(capture_preview_baselines, ws)
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -677,12 +1294,33 @@ class AgentRunner:
             output_text = (final_result or "\n".join(collected)).strip()
             summary = output_text.splitlines()[0][:180] if output_text else f"Finished with exit code {exit_code}"
             git_stat = await asyncio.to_thread(_git_status_summary, ws)
-            artifacts = await asyncio.to_thread(collect_run_artifacts, ws, before_images, output_text)
+            prior_runs = self.db.get_run_chain(run_id)
+            artifacts = await asyncio.to_thread(
+                collect_run_artifacts,
+                ws,
+                before_images,
+                output_text,
+                run_id=run_id,
+                baselines=baselines,
+                baselines_dir=self.baselines_dir,
+                prior_runs=prior_runs,
+            )
 
             if run_id in self._stopped_ids:
                 status = "stopped"
             else:
                 status = "completed" if exit_code == 0 else "failed"
+
+            deploy_build_id: str | None = None
+            if status == "completed" and safe_mode == "execute" and auto_deploy and self.ios_deployer:
+                is_mobile, _platform = await asyncio.to_thread(detect_mobile_platform, ws)
+                if is_mobile:
+                    try:
+                        bjob = await self.ios_deployer.start_install(ws, run_id=run_id)
+                        deploy_build_id = str(bjob.get("id") or "") or None
+                    except Exception as exc:
+                        seq += 1
+                        self._emit(run_id, seq, "stderr", f"Auto-deploy skipped: {str(exc)[:200]}")
 
             self.db.update_run(
                 run_id,
@@ -693,10 +1331,25 @@ class AgentRunner:
                 git_status=git_stat,
                 session_id=session_id,
                 artifacts_json=json.dumps(artifacts),
+                deploy_build_id=deploy_build_id,
                 finished_at=utc_now_iso(),
             )
             seq += 1
             self._emit(run_id, seq, "status", f"Run {status} (exit {exit_code})")
+            dirty_count = len([ln for ln in git_stat.splitlines() if ln.strip()])
+            await self._emit_notification(
+                "run_completed",
+                {
+                    "run_id": run_id,
+                    "agent": agent,
+                    "repo_name": repo_name or ws.name,
+                    "status": status,
+                    "summary": summary,
+                    "screenshot_count": len(artifacts),
+                    "dirty_count": dirty_count,
+                    "deploy_build_id": deploy_build_id,
+                },
+            )
             self._notify_done(run_id, status)
         except Exception as exc:
             self.db.update_run(
@@ -708,6 +1361,18 @@ class AgentRunner:
             )
             seq += 1
             self._emit(run_id, seq, "stderr", str(exc)[:1000])
+            await self._emit_notification(
+                "run_completed",
+                {
+                    "run_id": run_id,
+                    "agent": agent,
+                    "repo_name": repo_name or ws.name,
+                    "status": "failed",
+                    "summary": f"Error: {str(exc)[:140]}",
+                    "screenshot_count": 0,
+                    "dirty_count": 0,
+                },
+            )
             self._notify_done(run_id, "failed")
         finally:
             self._procs.pop(run_id, None)
@@ -715,10 +1380,30 @@ class AgentRunner:
             self._tasks.pop(run_id, None)
 
     async def stop_run(self, run_id: str) -> bool:
+        self._stopped_ids.add(run_id)
+        # Unblock any pending approval event immediately so the run never deadlocks
+        expired = self.db.expire_run_approvals(run_id)
+        unblocked = False
+        for exp_row in expired:
+            exp_id = str(exp_row.get("id") or "")
+            if exp_id:
+                self._approval_run_map.pop(exp_id, None)
+                ev = self._approval_events.pop(exp_id, None)
+                if ev:
+                    ev.set()
+                    unblocked = True
+        for aid, mapped_run in list(self._approval_run_map.items()):
+            if mapped_run == run_id:
+                self._approval_run_map.pop(aid, None)
+                ev = self._approval_events.pop(aid, None)
+                if ev:
+                    ev.set()
+                    unblocked = True
+
         proc = self._procs.get(run_id)
         if not proc or proc.returncode is not None:
-            return False
-        self._stopped_ids.add(run_id)
+            task = self._tasks.get(run_id)
+            return bool(expired or unblocked or (task and not task.done()))
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -745,6 +1430,13 @@ class AgentRunner:
                 self._subscribers.pop(run_id, None)
 
     async def shutdown(self) -> None:
+        # Unblock all waiting approvals cleanly before stopping processes
+        for aid, rid in list(self._approval_run_map.items()):
+            self.db.expire_run_approvals(rid)
+            self._approval_run_map.pop(aid, None)
+            ev = self._approval_events.pop(aid, None)
+            if ev:
+                ev.set()
         for run_id in list(self._procs.keys()):
             await self.stop_run(run_id)
         if self._tasks:

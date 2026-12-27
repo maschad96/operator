@@ -83,16 +83,60 @@ class OperatorDB:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, seq);
+
+                CREATE TABLE IF NOT EXISTS preview_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    target_url TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_preview_sessions_run ON preview_sessions(run_id, expires_at);
+
+                CREATE TABLE IF NOT EXISTS approvals (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    risk_category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    command_preview TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    decided_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id, status);
+
+                CREATE TABLE IF NOT EXISTS device_tokens (
+                    id TEXT PRIMARY KEY,
+                    token TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    run_id TEXT,
+                    bundle_id TEXT NOT NULL,
+                    sandbox INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_device_tokens_kind ON device_tokens(kind, run_id);
                 """
             )
-            # Idempotent migration for existing DBs created before root_run_id
+            # Idempotent migration for existing DBs
             cols = {r[1] for r in cur.execute("PRAGMA table_info(runs)").fetchall()}
-            if "root_run_id" not in cols:
-                cur.execute("ALTER TABLE runs ADD COLUMN root_run_id TEXT")
-            if "effort" not in cols:
-                cur.execute("ALTER TABLE runs ADD COLUMN effort TEXT DEFAULT 'medium'")
-            if "artifacts_json" not in cols:
-                cur.execute("ALTER TABLE runs ADD COLUMN artifacts_json TEXT DEFAULT '[]'")
+            migrations = (
+                ("root_run_id", "ALTER TABLE runs ADD COLUMN root_run_id TEXT"),
+                ("effort", "ALTER TABLE runs ADD COLUMN effort TEXT DEFAULT 'medium'"),
+                ("artifacts_json", "ALTER TABLE runs ADD COLUMN artifacts_json TEXT DEFAULT '[]'"),
+                ("base_workspace", "ALTER TABLE runs ADD COLUMN base_workspace TEXT"),
+                ("worktree_path", "ALTER TABLE runs ADD COLUMN worktree_path TEXT"),
+                ("worktree_branch", "ALTER TABLE runs ADD COLUMN worktree_branch TEXT"),
+                ("is_worktree", "ALTER TABLE runs ADD COLUMN is_worktree INTEGER NOT NULL DEFAULT 0"),
+                ("auto_deploy", "ALTER TABLE runs ADD COLUMN auto_deploy INTEGER NOT NULL DEFAULT 0"),
+                ("deploy_build_id", "ALTER TABLE runs ADD COLUMN deploy_build_id TEXT"),
+                ("review_of_run_id", "ALTER TABLE runs ADD COLUMN review_of_run_id TEXT"),
+                ("handoff_from_run_id", "ALTER TABLE runs ADD COLUMN handoff_from_run_id TEXT"),
+            )
+            for col_name, ddl in migrations:
+                if col_name not in cols:
+                    cur.execute(ddl)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_runs_root ON runs(root_run_id, created_at ASC)")
             self._conn.commit()
             self._backfill_root_run_ids_locked()
@@ -216,16 +260,49 @@ class OperatorDB:
         parent_run_id: str | None = None,
         root_run_id: str | None = None,
         effort: str = "medium",
+        base_workspace: str | None = None,
+        worktree_path: str | None = None,
+        worktree_branch: str | None = None,
+        is_worktree: int = 0,
+        auto_deploy: int = 0,
+        deploy_build_id: str | None = None,
+        review_of_run_id: str | None = None,
+        handoff_from_run_id: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         resolved_root = root_run_id or run_id
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO runs (id, agent, mode, effort, workspace, repo_name, prompt, status, parent_run_id, root_run_id, created_at, started_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                INSERT INTO runs (
+                    id, agent, mode, effort, workspace, repo_name, prompt, status,
+                    parent_run_id, root_run_id, created_at, started_at,
+                    base_workspace, worktree_path, worktree_branch, is_worktree,
+                    auto_deploy, deploy_build_id, review_of_run_id, handoff_from_run_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, agent, mode, effort, workspace, repo_name, prompt, parent_run_id, resolved_root, now, now),
+                (
+                    run_id,
+                    agent,
+                    mode,
+                    effort,
+                    workspace,
+                    repo_name,
+                    prompt,
+                    parent_run_id,
+                    resolved_root,
+                    now,
+                    now,
+                    base_workspace,
+                    worktree_path,
+                    worktree_branch,
+                    int(bool(is_worktree)),
+                    int(bool(auto_deploy)),
+                    deploy_build_id,
+                    review_of_run_id,
+                    handoff_from_run_id,
+                ),
             )
             self._conn.commit()
         return self.get_run(run_id) or {}
@@ -251,6 +328,14 @@ class OperatorDB:
             "error",
             "finished_at",
             "artifacts_json",
+            "base_workspace",
+            "worktree_path",
+            "worktree_branch",
+            "is_worktree",
+            "auto_deploy",
+            "deploy_build_id",
+            "review_of_run_id",
+            "handoff_from_run_id",
         }
         clean = {k: v for k, v in fields.items() if k in allowed}
         if not clean:
@@ -260,6 +345,35 @@ class OperatorDB:
         with self._lock:
             self._conn.execute(f"UPDATE runs SET {cols} WHERE id = ?", vals)
             self._conn.commit()
+
+    def count_other_active_execute_runs(
+        self,
+        base_workspace: str,
+        exclude_root_run_id: str | None = None,
+    ) -> int:
+        with self._lock:
+            if exclude_root_run_id:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM runs
+                    WHERE status IN ('queued', 'running')
+                      AND mode = 'execute'
+                      AND COALESCE(base_workspace, workspace) = ?
+                      AND COALESCE(root_run_id, id) != ?
+                    """,
+                    (base_workspace, exclude_root_run_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM runs
+                    WHERE status IN ('queued', 'running')
+                      AND mode = 'execute'
+                      AND COALESCE(base_workspace, workspace) = ?
+                    """,
+                    (base_workspace,),
+                ).fetchone()
+            return int(row["c"]) if row else 0
 
     def list_runs(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -357,9 +471,232 @@ class OperatorDB:
             return [dict(r) for r in rows]
 
     def mark_orphaned_runs_stopped(self) -> None:
+        now = utc_now_iso()
         with self._lock:
             self._conn.execute(
                 "UPDATE runs SET status = 'stopped', error = 'Hub restarted while run was active', finished_at = ? WHERE status IN ('queued','running')",
-                (utc_now_iso(),),
+                (now,),
+            )
+            self._conn.execute(
+                "UPDATE approvals SET status = 'expired', decided_at = ? WHERE status = 'pending'",
+                (now,),
             )
             self._conn.commit()
+
+    # --- Preview Sessions (R1) ---
+    def create_preview_session(
+        self,
+        token_hash: str,
+        run_id: str,
+        port: int,
+        target_url: str,
+        expires_at: float,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock:
+            # Revoke any prior active sessions for this run so one active preview exists per run
+            self._conn.execute(
+                "UPDATE preview_sessions SET revoked = 1 WHERE run_id = ? AND revoked = 0",
+                (run_id,),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO preview_sessions (token_hash, run_id, port, target_url, expires_at, revoked, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (token_hash, run_id, int(port), target_url, float(expires_at), now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM preview_sessions WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def get_preview_session_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM preview_sessions WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_active_preview_session(self, run_id: str) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM preview_sessions
+                WHERE run_id = ? AND revoked = 0 AND expires_at > ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (run_id, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def revoke_preview_sessions(self, run_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE preview_sessions SET revoked = 1 WHERE run_id = ? AND revoked = 0",
+                (run_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    # --- Approvals (R2) ---
+    def create_approval(
+        self,
+        approval_id: str,
+        run_id: str,
+        risk_category: str,
+        title: str,
+        command_preview: str,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO approvals (id, run_id, risk_category, title, command_preview, status, decided_at, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)
+                """,
+                (approval_id, run_id, risk_category, title[:200], command_preview[:1000], now),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            return dict(row) if row else {}
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_approvals(
+        self,
+        status: str | None = None,
+        run_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if run_id:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(min(max(limit, 1), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM approvals {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def decide_approval(self, approval_id: str, status: str) -> dict[str, Any] | None:
+        if status not in ("allowed", "denied", "expired"):
+            raise ValueError(f"Invalid approval status: {status}")
+        now = utc_now_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            if not row:
+                return None
+            if row["status"] == "pending":
+                self._conn.execute(
+                    "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
+                    (status, now, approval_id),
+                )
+                self._conn.commit()
+                row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            return dict(row) if row else None
+
+    def expire_run_approvals(self, run_id: str) -> list[dict[str, Any]]:
+        now = utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM approvals WHERE run_id = ? AND status = 'pending'",
+                (run_id,),
+            ).fetchall()
+            if rows:
+                self._conn.execute(
+                    "UPDATE approvals SET status = 'expired', decided_at = ? WHERE run_id = ? AND status = 'pending'",
+                    (now, run_id),
+                )
+                self._conn.commit()
+            return [dict(r) for r in rows]
+
+    # --- Device Push Tokens (R2) ---
+    def upsert_device_token(
+        self,
+        token: str,
+        kind: str,
+        bundle_id: str,
+        run_id: str | None = None,
+        sandbox: bool = True,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_token = token.strip()
+        clean_kind = kind.strip()
+        clean_bundle = bundle_id.strip()
+        sandbox_int = 1 if sandbox else 0
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT id FROM device_tokens
+                WHERE token = ? AND kind = ? AND COALESCE(run_id, '') = COALESCE(?, '')
+                """,
+                (clean_token, clean_kind, run_id),
+            ).fetchone()
+            if existing:
+                tid = existing["id"]
+                self._conn.execute(
+                    """
+                    UPDATE device_tokens
+                    SET bundle_id = ?, sandbox = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_bundle, sandbox_int, now, tid),
+                )
+            else:
+                tid = uuid.uuid4().hex[:16]
+                self._conn.execute(
+                    """
+                    INSERT INTO device_tokens (id, token, kind, run_id, bundle_id, sandbox, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (tid, clean_token, clean_kind, run_id, clean_bundle, sandbox_int, now),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT id, token, kind, run_id, bundle_id, sandbox, updated_at FROM device_tokens WHERE id = ?",
+                (tid,),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def list_device_tokens(
+        self,
+        kind: str | None = None,
+        run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, token, kind, run_id, bundle_id, sandbox, updated_at FROM device_tokens {where} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_device_token(self, token_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM device_tokens WHERE id = ?", (token_id,))
+            self._conn.commit()
+            return cur.rowcount > 0

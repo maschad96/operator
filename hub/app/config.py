@@ -21,6 +21,28 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _env_float(key: str, default: float) -> float:
+    raw = os.getenv(key)
+    if not raw:
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.getenv(key)
+    if not raw:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _env_csv(key: str) -> tuple[str, ...]:
     raw = os.getenv(key, "")
     return tuple(item.strip() for item in raw.split(",") if item.strip())
@@ -63,6 +85,23 @@ class Settings:
     project_roots: tuple[str, ...] = field(default_factory=lambda: ("dev", "saas", "repos"))
     ios_device_udid: str = ""
     apple_team_id: str = ""
+    apns_key_path: Path | None = None
+    apns_key_id: str = ""
+    apns_team_id: str = ""
+    apns_topic: str = "com.example.operator"
+    apns_use_sandbox: bool = True
+    modules_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent / "hub" / "modules")
+    voice_model: str = "qwen3:4b"
+    voice_timeout_s: float = 2.5
+
+
+def ensure_directories(cfg: Settings | None = None, *, paths: tuple[Path, ...] = ()) -> None:
+    targets: list[Path] = []
+    if cfg is not None:
+        targets.extend([cfg.db_path.parent, cfg.scratch_dir, cfg.modules_dir, cfg.token_file.parent])
+    targets.extend(paths)
+    for d in targets:
+        d.mkdir(parents=True, exist_ok=True)
 
 
 def load_settings() -> Settings:
@@ -84,8 +123,10 @@ def load_settings() -> Settings:
 
     db_path = Path(_env("OPERATOR_DB_PATH", str(hub_root / "data" / "operator.sqlite"))).expanduser()
     scratch_dir = Path(_env("OPERATOR_SCRATCH_DIR", str(hub_root / "scratch"))).expanduser()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+    modules_dir = Path(_env("OPERATOR_MODULES_DIR", str(hub_root / "hub" / "modules"))).expanduser()
+    apns_raw = _env("OPERATOR_APNS_KEY_PATH", "")
+    apns_key_path = Path(apns_raw).expanduser() if apns_raw else None
+    ensure_directories(paths=(db_path.parent, scratch_dir, modules_dir))
 
     return Settings(
         host=_env("OPERATOR_HOST", "127.0.0.1"),
@@ -105,4 +146,12 @@ def load_settings() -> Settings:
         project_roots=project_roots,
         ios_device_udid=_env("OPERATOR_IOS_DEVICE_UDID", ""),
         apple_team_id=_env("OPERATOR_APPLE_TEAM_ID", ""),
+        apns_key_path=apns_key_path,
+        apns_key_id=_env("OPERATOR_APNS_KEY_ID", ""),
+        apns_team_id=_env("OPERATOR_APNS_TEAM_ID", ""),
+        apns_topic=_env("OPERATOR_APNS_TOPIC", "com.example.operator"),
+        apns_use_sandbox=_env_bool("OPERATOR_APNS_USE_SANDBOX", True),
+        modules_dir=modules_dir,
+        voice_model=_env("OPERATOR_VOICE_MODEL", "qwen3:4b"),
+        voice_timeout_s=_env_float("OPERATOR_VOICE_TIMEOUT_S", 2.5),
     )

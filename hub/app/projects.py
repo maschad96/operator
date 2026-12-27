@@ -74,6 +74,56 @@ def invalidate_projects_cache() -> None:
     _CACHE.clear()
 
 
+def detect_mobile_platform(path: Path) -> tuple[bool, str | None]:
+    """Return (is_mobile, mobile_platform) where platform is 'ios' | 'android' | 'rn' | None."""
+    has_ios = (path / "project.yml").is_file()
+    if not has_ios:
+        try:
+            has_ios = any(p.suffix in (".xcodeproj", ".xcworkspace") for p in path.iterdir() if p.is_dir())
+        except OSError:
+            has_ios = False
+    if not has_ios and (path / "ios").is_dir():
+        ios_sub = path / "ios"
+        has_ios = (ios_sub / "project.yml").is_file()
+        if not has_ios:
+            try:
+                has_ios = any(p.suffix in (".xcodeproj", ".xcworkspace") for p in ios_sub.iterdir() if p.is_dir())
+            except OSError:
+                pass
+
+    has_android = (
+        (path / "android" / "app" / "build.gradle").is_file()
+        or (path / "android" / "app" / "build.gradle.kts").is_file()
+        or (path / "android" / "gradlew").is_file()
+        or (
+            (path / "gradlew").is_file()
+            and ((path / "app" / "build.gradle").is_file() or (path / "app" / "build.gradle.kts").is_file())
+        )
+    )
+
+    is_rn = False
+    pkg = path / "package.json"
+    if pkg.is_file() and (has_android or (path / "ios").is_dir()):
+        try:
+            pkg_text = pkg.read_text(encoding="utf-8", errors="ignore")[:32768]
+            if '"react-native"' in pkg_text or '"expo"' in pkg_text:
+                is_rn = True
+        except OSError:
+            pass
+        if not is_rn and has_android and (path / "ios").is_dir():
+            is_rn = True
+
+    if is_rn:
+        return True, "rn"
+    if has_ios and has_android:
+        return True, "rn"
+    if has_ios:
+        return True, "ios"
+    if has_android:
+        return True, "android"
+    return False, None
+
+
 def _detect_markers(path: Path) -> tuple[bool, bool, list[str]]:
     """Return (is_git, is_project, marker_labels)."""
     is_git = (path / ".git").exists()
@@ -87,7 +137,13 @@ def _detect_markers(path: Path) -> tuple[bool, bool, list[str]]:
                 labels.append("Xcode")
     except OSError:
         pass
-    is_project = is_git or bool(labels)
+    is_mobile, mobile_platform = detect_mobile_platform(path)
+    if is_mobile:
+        if mobile_platform == "rn" and "RN" not in labels:
+            labels.append("RN")
+        elif mobile_platform == "android" and "Android" not in labels:
+            labels.append("Android")
+    is_project = is_git or bool(labels) or is_mobile
     return is_git, is_project, labels[:3]
 
 
@@ -119,6 +175,7 @@ def _inspect_candidate(
     if not path.is_dir():
         return None
     is_git, is_project, markers = _detect_markers(path)
+    is_mobile, mobile_platform = detect_mobile_platform(path)
     is_fav = path.name in favorite_set and group_id == "dev"
     if not (is_project or is_fav or include_all_folders):
         return None
@@ -149,6 +206,8 @@ def _inspect_candidate(
         "group": group_id,
         "is_git": is_git,
         "is_project": is_project or is_fav,
+        "is_mobile": is_mobile,
+        "mobile_platform": mobile_platform,
         "markers": markers,
         "branch": branch or ("workspace" if not is_git else "detached"),
         "dirty": dirty,

@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,82 @@ def _env() -> dict[str, str]:
 
 def _safe_slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", (text or "app").strip()).strip("-_") or "app"
+
+
+def _find_android_root(ws: Path) -> Path | None:
+    android_sub = ws / "android"
+    if android_sub.is_dir() and (
+        (android_sub / "gradlew").is_file()
+        or (android_sub / "app" / "build.gradle").is_file()
+        or (android_sub / "app" / "build.gradle.kts").is_file()
+    ):
+        return android_sub.resolve()
+    if (ws / "gradlew").is_file() and (
+        (ws / "app" / "build.gradle").is_file()
+        or (ws / "app" / "build.gradle.kts").is_file()
+    ):
+        return ws.resolve()
+    return None
+
+
+def _discover_adb_device() -> dict[str, Any]:
+    adb = shutil.which("adb", path=FULL_PATH)
+    if not adb:
+        return {"connected": False, "serial": "", "model": ""}
+    try:
+        res = subprocess.run(
+            [adb, "devices", "-l"],
+            env=_env(),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return {"connected": False, "serial": "", "model": ""}
+        for line in (res.stdout or "").splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serial = parts[0]
+                model = ""
+                for token in parts[2:]:
+                    if token.startswith("model:"):
+                        model = token.split(":", 1)[1].replace("_", " ")
+                        break
+                return {"connected": True, "serial": serial, "model": model or serial}
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return {"connected": False, "serial": "", "model": ""}
+
+
+def _package_app_to_ipa(app_bundle: Path, ipa_dest: Path) -> bool:
+    if not app_bundle.is_dir():
+        return False
+    ipa_dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="op_ipa_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        payload_dir = tmp_path / "Payload"
+        payload_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(app_bundle, payload_dir / app_bundle.name, symlinks=True)
+        ditto = shutil.which("ditto", path=FULL_PATH)
+        if ditto:
+            res = subprocess.run(
+                [ditto, "-c", "-k", "--sequesterRsrc", "--keepParent", str(payload_dir), str(ipa_dest)],
+                env=_env(),
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            if res.returncode == 0 and ipa_dest.is_file():
+                return True
+        # Fallback pure-Python zip
+        with zipfile.ZipFile(ipa_dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for root, _dirs, files in os.walk(payload_dir):
+                for fname in files:
+                    fpath = Path(root) / fname
+                    zf.write(fpath, fpath.relative_to(tmp_path))
+        return ipa_dest.is_file()
 
 
 def _find_ios_root(ws: Path) -> tuple[Path | None, Path | None, str, bool]:
@@ -297,13 +374,30 @@ def _signing_overrides(team_id: str, found_in_project: bool) -> list[str]:
 
 
 class IOSDeployManager:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, notifier: Any = None) -> None:
         self.settings = settings
+        self.notifier = notifier
         self.builds_dir = (settings.db_path.parent / "ios_builds").resolve()
         self.builds_dir.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._load_persisted_jobs()
+
+    def set_notifier(self, notifier: Any) -> None:
+        self.notifier = notifier
+
+    async def _notify_build_update(self, job: dict[str, Any]) -> None:
+        if not self.notifier:
+            return
+        payload = self._public_job(job)
+        try:
+            fn = getattr(self.notifier, "emit_event", None) or getattr(self.notifier, "emit", None)
+            if fn:
+                res = fn("ios_build_update", payload)
+                if asyncio.iscoroutine(res):
+                    await res
+        except Exception:
+            pass
 
     def _load_persisted_jobs(self) -> None:
         now = time.time()
@@ -339,11 +433,33 @@ class IOSDeployManager:
             del logs[:-80]
 
     def _prune_old_builds(self) -> None:
-        dirs = [p for p in self.builds_dir.iterdir() if p.is_dir() and p.name != "dd"]
-        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for old in dirs[_MAX_SAVED_BUILDS:]:
-            self._jobs.pop(old.name, None)
-            shutil.rmtree(old, ignore_errors=True)
+        by_workspace: dict[str, list[tuple[float, Path]]] = {}
+        active_statuses = {"queued", "preparing", "generating", "building", "archiving", "installing"}
+        for p in self.builds_dir.iterdir():
+            if not p.is_dir() or p.name == "dd":
+                continue
+            job = self._jobs.get(p.name)
+            if job is None and (p / "meta.json").is_file():
+                try:
+                    job = json.loads((p / "meta.json").read_text(encoding="utf-8"))
+                except Exception:
+                    job = None
+            if job and job.get("status") in active_statuses:
+                continue
+            ws_key = ""
+            created_ts = p.stat().st_mtime
+            if job:
+                raw_ws = str(job.get("workspace") or "").strip()
+                ws_key = str(Path(raw_ws).resolve()) if raw_ws else ""
+                if job.get("created_epoch"):
+                    created_ts = float(job["created_epoch"])
+            by_workspace.setdefault(ws_key, []).append((created_ts, p))
+
+        for _ws_key, entries in by_workspace.items():
+            entries.sort(key=lambda item: item[0], reverse=True)
+            for _ts, old in entries[_MAX_SAVED_BUILDS:]:
+                self._jobs.pop(old.name, None)
+                shutil.rmtree(old, ignore_errors=True)
 
     def _latest_for_workspace(self, ws: Path) -> dict[str, Any] | None:
         ws_str = str(ws.resolve())
@@ -355,8 +471,15 @@ class IOSDeployManager:
 
     @staticmethod
     def _public_job(job: dict[str, Any]) -> dict[str, Any]:
-        # Never leak raw OTA token separately when expired; strip internal token field
-        return {k: v for k, v in job.items() if k not in ("ota_token", "manifest_path", "ipa_path")}
+        # Never leak raw OTA token or internal local filesystem paths
+        out = {k: v for k, v in job.items() if k not in ("ota_token", "manifest_path", "ipa_path", "apk_path")}
+        ipa_p = job.get("ipa_path")
+        apk_p = job.get("apk_path")
+        out["platform"] = job.get("platform") or ("android" if apk_p else "ios")
+        out["has_artifact"] = bool(
+            (ipa_p and Path(str(ipa_p)).is_file()) or (apk_p and Path(str(apk_p)).is_file())
+        )
+        return out
 
     def get_job(self, build_id: str) -> dict[str, Any] | None:
         job = self._jobs.get(build_id)
@@ -368,20 +491,83 @@ class IOSDeployManager:
             self._save_job(job)
         return self._public_job(job)
 
+    def list_builds(
+        self,
+        workspace: str | Path | None = None,
+        run_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        now = time.time()
+        ws_filter = str(Path(workspace).expanduser().resolve()) if workspace else None
+        matches: list[dict[str, Any]] = []
+        for job in self._jobs.values():
+            if ws_filter and str(job.get("workspace") or "") != ws_filter:
+                continue
+            if run_id and str(job.get("run_id") or "") != run_id:
+                continue
+            if job.get("status") == "ota_ready" and float(job.get("ota_expires_at") or 0) < now:
+                job["status"] = "expired"
+                job["ota_install_url"] = None
+                self._save_job(job)
+            matches.append(job)
+        matches.sort(key=lambda j: float(j.get("created_epoch") or 0), reverse=True)
+        return [self._public_job(j) for j in matches[: max(1, min(limit, 50))]]
+
+    def get_build_file(self, build_id: str) -> tuple[Path, str, str] | None:
+        job = self._jobs.get(build_id)
+        if not job:
+            return None
+        slug = _safe_slug(str(job.get("app_name") or job.get("project_name") or "app"))
+        apk_path = Path(str(job.get("apk_path") or ""))
+        if job.get("apk_path") and apk_path.is_file():
+            return apk_path, "application/vnd.android.package-archive", f"{slug}.apk"
+        ipa_path = Path(str(job.get("ipa_path") or ""))
+        if job.get("ipa_path") and ipa_path.is_file():
+            return ipa_path, "application/octet-stream", f"{slug}.ipa"
+        return None
+
     def detect_state(self, ws: Path) -> dict[str, Any]:
-        proj_dir, proj_file, proj_type, has_yml = _find_ios_root(ws.resolve())
-        if not proj_dir or not proj_file:
+        ws_resolved = ws.resolve()
+        proj_dir, proj_file, proj_type, has_yml = _find_ios_root(ws_resolved)
+        android_dir = _find_android_root(ws_resolved)
+
+        if (not proj_dir or not proj_file) and not android_dir:
             return {"is_ios": False}
+
+        builds = self.list_builds(workspace=ws_resolved, limit=5)
+
+        if not proj_dir or not proj_file:
+            adb_dev = _discover_adb_device()
+            is_rn = (ws_resolved / "package.json").is_file()
+            return {
+                "is_ios": False,
+                "is_android": True,
+                "is_mobile": True,
+                "mobile_platform": "rn" if is_rn else "android",
+                "android_dir": str(android_dir),
+                "adb_connected": bool(adb_dev.get("connected")),
+                "adb_device": str(adb_dev.get("model") or adb_dev.get("serial") or ""),
+                "latest_build": self._latest_for_workspace(ws_resolved),
+                "builds": builds,
+            }
+
         schemes = _list_schemes(proj_dir, proj_file, proj_type)
         scheme = _pick_default_scheme(schemes, proj_file)
         dev = discover_physical_device(self.settings.ios_device_udid)
         dist_cert = has_distribution_cert()
+        is_rn = bool(android_dir) or (
+            (ws_resolved / "package.json").is_file() and (ws_resolved / "ios").is_dir()
+        )
         return {
             "is_ios": True,
+            "is_android": bool(android_dir),
+            "is_mobile": True,
+            "mobile_platform": "rn" if is_rn else "ios",
             "project_dir": str(proj_dir),
             "project_file": proj_file.name,
             "project_type": proj_type,
             "has_project_yml": has_yml,
+            "android_dir": str(android_dir) if android_dir else None,
             "scheme": scheme,
             "schemes": schemes,
             "device_connected": bool(dev.get("connected")),
@@ -389,12 +575,12 @@ class IOSDeployManager:
             "device_udid": str(dev.get("udid") or ""),
             "distribution_cert": dist_cert,
             "ota_capable": bool(dist_cert and self.settings.tailscale_url.startswith("https://")),
-            "latest_build": self._latest_for_workspace(ws),
+            "latest_build": self._latest_for_workspace(ws_resolved),
+            "builds": builds,
         }
 
-    def resolve_ota_artifact(self, token: str, kind: str, consume_download: bool = True) -> tuple[Path, str, str] | None:
-        """Validate expiring tailnet OTA token in constant time. Return (path, media_type, filename)."""
-        if not token or len(token) < 16 or kind not in ("manifest", "ipa"):
+    def _match_ota_job(self, token: str) -> dict[str, Any] | None:
+        if not token or len(token) < 16:
             return None
         now = time.time()
         matched: dict[str, Any] | None = None
@@ -410,6 +596,15 @@ class IOSDeployManager:
             matched["ota_install_url"] = None
             self._save_job(matched)
             return None
+        return matched
+
+    def resolve_ota_artifact(self, token: str, kind: str, consume_download: bool = True) -> tuple[Path, str, str] | None:
+        """Validate expiring tailnet OTA token in constant time. Return (path, media_type, filename)."""
+        if kind not in ("manifest", "ipa", "apk"):
+            return None
+        matched = self._match_ota_job(token)
+        if not matched:
+            return None
         if kind == "ipa":
             downloads = int(matched.get("ota_downloads") or 0)
             if consume_download and downloads >= _OTA_MAX_DOWNLOADS:
@@ -421,11 +616,25 @@ class IOSDeployManager:
                 matched["ota_downloads"] = downloads + 1
                 self._save_job(matched)
             return ipa_path, "application/octet-stream", f"{_safe_slug(matched.get('app_name') or 'app')}.ipa"
+        if kind == "apk":
+            downloads = int(matched.get("ota_downloads") or 0)
+            if consume_download and downloads >= _OTA_MAX_DOWNLOADS:
+                return None
+            apk_path = Path(str(matched.get("apk_path") or ""))
+            if not apk_path.is_file():
+                return None
+            if consume_download:
+                matched["ota_downloads"] = downloads + 1
+                self._save_job(matched)
+            return apk_path, "application/vnd.android.package-archive", f"{_safe_slug(matched.get('app_name') or 'app')}.apk"
 
         manifest_path = Path(str(matched.get("manifest_path") or ""))
         if not manifest_path.is_file():
             return None
         return manifest_path, "application/xml", "manifest.plist"
+
+    def resolve_apk_ota(self, token: str, consume_download: bool = True) -> tuple[Path, str, str] | None:
+        return self.resolve_ota_artifact(token, "apk", consume_download=consume_download)
 
     async def start_install(
         self,
@@ -434,6 +643,7 @@ class IOSDeployManager:
         scheme: str | None = None,
         configuration: str = "Debug",
         launch: bool = True,
+        platform: str | None = None,
     ) -> dict[str, Any]:
         ws_resolved = ws.resolve()
         # Reuse active build if already running on this workspace
@@ -449,8 +659,17 @@ class IOSDeployManager:
                 return self._public_job(j)
 
         proj_dir, proj_file, proj_type, has_yml = await asyncio.to_thread(_find_ios_root, ws_resolved)
-        if not proj_dir or not proj_file:
-            raise ValueError("No iOS project (project.yml, .xcodeproj, or .xcworkspace) found in workspace.")
+        android_dir = await asyncio.to_thread(_find_android_root, ws_resolved)
+
+        want_android = (platform or "").strip().lower() == "android"
+        if want_android and android_dir:
+            use_android = True
+        elif proj_dir and proj_file and not want_android:
+            use_android = False
+        elif android_dir:
+            use_android = True
+        else:
+            raise ValueError("No iOS or Android project (project.yml, .xcodeproj, .xcworkspace, or android/gradlew) found in workspace.")
 
         build_id = uuid.uuid4().hex[:12]
         safe_cfg = "Release" if configuration.lower() == "release" else "Debug"
@@ -458,8 +677,9 @@ class IOSDeployManager:
             "id": build_id,
             "run_id": run_id or "",
             "workspace": str(ws_resolved),
-            "project_dir": str(proj_dir),
-            "project_name": proj_file.stem,
+            "platform": "android" if use_android else "ios",
+            "project_dir": str(android_dir if use_android else proj_dir),
+            "project_name": ws_resolved.name if use_android else proj_file.stem,
             "scheme": (scheme or "").strip(),
             "configuration": safe_cfg,
             "status": "queued",
@@ -480,8 +700,131 @@ class IOSDeployManager:
         }
         self._jobs[build_id] = job
         self._save_job(job)
-        task = asyncio.create_task(self._run_job(job, proj_dir, proj_file, proj_type, has_yml, launch))
+        await self._notify_build_update(job)
+        if use_android:
+            assert android_dir is not None
+            task = asyncio.create_task(self._run_android_job(job, android_dir))
+        else:
+            assert proj_dir is not None and proj_file is not None
+            task = asyncio.create_task(self._run_job(job, proj_dir, proj_file, proj_type, has_yml, launch))
         self._tasks[build_id] = task
+        return self._public_job(job)
+
+    async def reinstall_build(self, build_id: str, launch: bool = True) -> dict[str, Any]:
+        job = self._jobs.get(build_id)
+        if not job:
+            raise ValueError("Build not found.")
+        platform = str(job.get("platform") or ("android" if job.get("apk_path") else "ios"))
+
+        if platform == "android":
+            apk_path = Path(str(job.get("apk_path") or ""))
+            if not apk_path.is_file():
+                raise ValueError("Archived .apk file is no longer available for this build.")
+
+            token = secrets.token_urlsafe(24)
+            expires_at = time.time() + _OTA_TTL_SECONDS
+            base_url = self.settings.tailscale_url.rstrip("/")
+            apk_url = f"{base_url}/api/mobile/ota/{token}/app.apk"
+            job["ota_token"] = token
+            job["ota_expires_at"] = expires_at
+            job["ota_downloads"] = 0
+            job["ota_install_url"] = apk_url
+
+            adb_dev = await asyncio.to_thread(_discover_adb_device)
+            if adb_dev.get("connected") and adb_dev.get("serial"):
+                adb_bin = shutil.which("adb", path=FULL_PATH) or "adb"
+                rc = await self._run_subproc(
+                    job,
+                    [adb_bin, "-s", str(adb_dev["serial"]), "install", "-r", str(apk_path)],
+                    apk_path.parent,
+                    timeout=120.0,
+                )
+                if rc == 0:
+                    job["method"] = "adb"
+                    job["device_name"] = str(adb_dev.get("model") or adb_dev.get("serial") or "Android")
+                    job["status"] = "installed"
+                    job["step"] = "Reinstalled"
+                    job["summary"] = f"Reinstalled {job.get('app_name') or 'APK'} on {job['device_name']}"
+                    job["finished_epoch"] = time.time()
+                    self._save_job(job)
+                    await self._notify_build_update(job)
+                    return self._public_job(job)
+
+            job["method"] = "ota"
+            job["status"] = "ota_ready"
+            job["step"] = "Ready to download"
+            job["summary"] = f"APK download ready for {job.get('app_name') or job.get('project_name')} (valid 30m)"
+            job["finished_epoch"] = time.time()
+            self._save_job(job)
+            await self._notify_build_update(job)
+            return self._public_job(job)
+
+        # iOS reinstall from archived .ipa
+        ipa_path = Path(str(job.get("ipa_path") or ""))
+        if not ipa_path.is_file():
+            raise ValueError("Archived .ipa file is no longer available for this build.")
+
+        dev = await asyncio.to_thread(discover_physical_device, self.settings.ios_device_udid, True)
+        if dev.get("connected") and dev.get("udid"):
+            udid = str(dev["udid"])
+            job["device_name"] = str(dev.get("name") or "iPhone")
+            job["method"] = "devicectl"
+            job["status"] = "installing"
+            job["step"] = f"Reinstalling {job.get('app_name') or 'app'} on {job['device_name']}…"
+            self._save_job(job)
+            rc_inst = await self._run_subproc(
+                job,
+                ["xcrun", "devicectl", "device", "install", "app", "--device", udid, str(ipa_path)],
+                ipa_path.parent,
+                timeout=180.0,
+            )
+            if rc_inst != 0:
+                raise RuntimeError(f"devicectl reinstall failed (exit {rc_inst}).")
+            bundle_id = str(job.get("bundle_id") or "")
+            if launch and bundle_id:
+                await self._run_subproc(
+                    job,
+                    ["xcrun", "devicectl", "device", "process", "launch", "--device", udid, "--terminate-existing", bundle_id],
+                    ipa_path.parent,
+                    timeout=30.0,
+                )
+            job["status"] = "installed"
+            job["step"] = "Reinstalled"
+            job["summary"] = f"Reinstalled {job.get('app_name') or 'App'} {job.get('version') or ''} on {job['device_name']}"
+            job["finished_epoch"] = time.time()
+            self._save_job(job)
+            await self._notify_build_update(job)
+            return self._public_job(job)
+
+        # Mint fresh 30-min OTA link from archived .ipa without rebuilding
+        if not self.settings.tailscale_url.startswith("https://"):
+            raise RuntimeError("OPERATOR_TAILSCALE_URL must use HTTPS for iOS OTA installs.")
+        token = secrets.token_urlsafe(24)
+        expires_at = time.time() + _OTA_TTL_SECONDS
+        base_url = self.settings.tailscale_url.rstrip("/")
+        ipa_url = f"{base_url}/api/ios/ota/{token}/app.ipa"
+        manifest_url = f"{base_url}/api/ios/ota/{token}/manifest.plist"
+        manifest_path = ipa_path.parent / "manifest.plist"
+        manifest_path.write_bytes(
+            build_ota_manifest(
+                ipa_url,
+                str(job.get("bundle_id") or "com.example.app"),
+                str(job.get("version") or "1.0.0"),
+                str(job.get("app_name") or job.get("project_name") or "App"),
+            )
+        )
+        job["ota_token"] = token
+        job["manifest_path"] = str(manifest_path)
+        job["ota_expires_at"] = expires_at
+        job["ota_downloads"] = 0
+        job["ota_install_url"] = f"itms-services://?action=download-manifest&url={urllib.parse.quote(manifest_url, safe='')}"
+        job["method"] = "ota"
+        job["status"] = "ota_ready"
+        job["step"] = "Ready to install"
+        job["summary"] = f"OTA link ready for {job.get('app_name') or 'App'} {job.get('version') or ''} (valid 30m)"
+        job["finished_epoch"] = time.time()
+        self._save_job(job)
+        await self._notify_build_update(job)
         return self._public_job(job)
 
     async def _run_subproc(self, job: dict[str, Any], cmd: list[str], cwd: Path, timeout: float = 360.0) -> int:
@@ -647,11 +990,18 @@ class IOSDeployManager:
                         timeout=30.0,
                     )
 
+                bdir = self.builds_dir / job["id"]
+                ipa_final = bdir / "app.ipa"
+                if await asyncio.to_thread(_package_app_to_ipa, app_bundle, ipa_final):
+                    job["ipa_path"] = str(ipa_final)
+
                 job["status"] = "installed"
                 job["step"] = "Installed"
                 job["summary"] = f"Installed {app_name} {version} on {job['device_name'] or 'iPhone'}"
                 job["finished_epoch"] = time.time()
                 self._save_job(job)
+                await asyncio.to_thread(self._prune_old_builds)
+                await self._notify_build_update(job)
                 return
 
             # Path B: Tailscale HTTPS OTA Ad-Hoc export
@@ -704,10 +1054,6 @@ class IOSDeployManager:
             if not arch_apps:
                 raise RuntimeError("Archive missing .app bundle.")
             bundle_id, version, app_name = _read_app_plist(arch_apps[0])
-            if not team_id:
-                raise RuntimeError(
-                    "Set OPERATOR_APPLE_TEAM_ID in .env (or DEVELOPMENT_TEAM in your Xcode project) for Ad-Hoc OTA exports."
-                )
             opts_path = bdir / "ExportOptions.plist"
             opts_path.write_bytes(
                 plistlib.dumps(
@@ -769,6 +1115,7 @@ class IOSDeployManager:
             job["finished_epoch"] = time.time()
             self._save_job(job)
             await asyncio.to_thread(self._prune_old_builds)
+            await self._notify_build_update(job)
         except Exception as exc:
             job["status"] = "failed"
             job["error"] = str(exc)[:600]
@@ -777,5 +1124,97 @@ class IOSDeployManager:
             job["finished_epoch"] = time.time()
             self._append_log(job, str(exc))
             self._save_job(job)
+            await self._notify_build_update(job)
+        finally:
+            self._tasks.pop(job["id"], None)
+
+    async def _run_android_job(self, job: dict[str, Any], android_dir: Path) -> None:
+        try:
+            job["status"] = "preparing"
+            job["step"] = "Checking Gradle & Android device…"
+            self._save_job(job)
+
+            gradlew = android_dir / "gradlew"
+            if not gradlew.is_file():
+                raise RuntimeError("android/gradlew not found in workspace.")
+
+            task_name = "assembleRelease" if job["configuration"] == "Release" else "assembleDebug"
+            job["status"] = "building"
+            job["step"] = f"Running {task_name}…"
+            self._save_job(job)
+
+            rc = await self._run_subproc(
+                job,
+                ["bash", str(gradlew), task_name],
+                android_dir,
+                timeout=420.0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"Gradle {task_name} failed (exit {rc}).")
+
+            apk_root = android_dir / "app" / "build" / "outputs" / "apk"
+            apks = sorted(
+                apk_root.rglob("*.apk") if apk_root.is_dir() else [],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not apks:
+                raise RuntimeError("Gradle succeeded but no .apk artifact was produced.")
+
+            bdir = self.builds_dir / job["id"]
+            bdir.mkdir(parents=True, exist_ok=True)
+            apk_final = bdir / "app.apk"
+            shutil.copy2(apks[0], apk_final)
+
+            app_name = job.get("project_name") or Path(job["workspace"]).name
+            token = secrets.token_urlsafe(24)
+            expires_at = time.time() + _OTA_TTL_SECONDS
+            base_url = self.settings.tailscale_url.rstrip("/")
+            apk_url = f"{base_url}/api/mobile/ota/{token}/app.apk"
+
+            job["app_name"] = app_name
+            job["apk_path"] = str(apk_final)
+            job["ota_token"] = token
+            job["ota_expires_at"] = expires_at
+            job["ota_install_url"] = apk_url
+
+            adb_dev = await asyncio.to_thread(_discover_adb_device)
+            if adb_dev.get("connected") and adb_dev.get("serial"):
+                job["method"] = "adb"
+                job["device_name"] = str(adb_dev.get("model") or adb_dev.get("serial") or "Android")
+                job["status"] = "installing"
+                job["step"] = f"Installing APK on {job['device_name']}…"
+                self._save_job(job)
+                adb_bin = shutil.which("adb", path=FULL_PATH) or "adb"
+                rc_adb = await self._run_subproc(
+                    job,
+                    [adb_bin, "-s", str(adb_dev["serial"]), "install", "-r", str(apk_final)],
+                    android_dir,
+                    timeout=120.0,
+                )
+                if rc_adb != 0:
+                    raise RuntimeError(f"adb install failed (exit {rc_adb}).")
+                job["status"] = "installed"
+                job["step"] = "Installed"
+                job["summary"] = f"Installed {app_name}.apk on {job['device_name']}"
+            else:
+                job["method"] = "ota"
+                job["status"] = "ota_ready"
+                job["step"] = "Ready to download"
+                job["summary"] = f"Built {app_name}.apk — download link valid 30m"
+
+            job["finished_epoch"] = time.time()
+            self._save_job(job)
+            await asyncio.to_thread(self._prune_old_builds)
+            await self._notify_build_update(job)
+        except Exception as exc:
+            job["status"] = "failed"
+            job["error"] = str(exc)[:600]
+            job["step"] = "Failed"
+            job["summary"] = f"Failed: {str(exc)[:140]}"
+            job["finished_epoch"] = time.time()
+            self._append_log(job, str(exc))
+            self._save_job(job)
+            await self._notify_build_update(job)
         finally:
             self._tasks.pop(job["id"], None)

@@ -4,57 +4,61 @@ import UIKit
 struct PulseView: View {
     @EnvironmentObject private var store: OperatorStore
     @State private var showQuickCapture = false
+    @State private var handoffBusyProvider: String?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    hostHeroCard
-                    shortcutsGrid
-                    usageLimitsSection
-                    servicesGrid
-                    reposSection
-                    setupSection
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            .background(OpTheme.canvas)
-            .navigationTitle("Pulse")
-            .toolbarColorScheme(.dark, for: .navigationBar)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showQuickCapture = true
-                        Haptics.tap()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        hostHeroCard
+                        shortcutsGrid
+                        modulesSection
+                        usageLimitsSection
+                        servicesGrid
+                        reposSection
+                        setupSection
                     }
-                    .accessibilityLabel("Quick note to vault")
-                    Button {
-                        Task {
-                            async let p: Void = store.refreshPulse()
-                            async let u: Void = store.refreshUsage(force: true)
-                            _ = await (p, u)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(OpTheme.canvas)
+                .navigationTitle("Pulse")
+                .toolbarColorScheme(.dark, for: .navigationBar)
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            showQuickCapture = true
+                            Haptics.tap()
+                        } label: {
+                            Image(systemName: "square.and.pencil")
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                        .accessibilityLabel("Quick note to vault")
+                        Button {
+                            Task {
+                                async let p: Void = store.refreshPulse()
+                                async let u: Void = store.refreshUsage(force: true)
+                                async let m: Void = store.refreshModules()
+                                _ = await (p, u, m)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                 }
-            }
-            .refreshable {
-                async let p: Void = store.refreshPulse()
-                async let u: Void = store.refreshUsage(force: true)
-                _ = await (p, u)
-            }
-            .sheet(isPresented: $showQuickCapture) {
-                QuickCaptureSheet()
-                    .environmentObject(store)
-            }
+                .refreshable {
+                    async let p: Void = store.refreshPulse()
+                    async let u: Void = store.refreshUsage(force: true)
+                    async let m: Void = store.refreshModules()
+                    _ = await (p, u, m)
+                }
+                .sheet(isPresented: $showQuickCapture) {
+                    QuickCaptureSheet()
+                        .environmentObject(store)
+                }
         }
     }
 
-    // MARK: - Quick Actions Grid
+    // MARK: - Critical Shortcuts Grid
     private var shortcutsGrid: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("QUICK ACTIONS")
@@ -112,6 +116,63 @@ struct PulseView: View {
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .opCard(radius: 16, stroke: tint.opacity(0.22))
+    }
+
+    // MARK: - R5: Declarative Hub Modules
+    private var modulesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("HUB MODULES")
+                    .font(.system(size: 11, weight: .black, design: .monospaced))
+                    .foregroundStyle(OpTheme.muted)
+                Spacer()
+                if store.isLoadingModules {
+                    ProgressView().controlSize(.mini).tint(OpTheme.mint)
+                }
+            }
+
+            if store.modules.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "puzzlepiece.extension")
+                        .foregroundStyle(OpTheme.muted)
+                    Text(store.isLoadingModules ? "Loading Hub modules…" : "No declarative Hub modules available.")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(OpTheme.muted)
+                }
+                .padding(13)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opCard(radius: 15)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(store.modules) { module in
+                        let tint = moduleAccentColor(module.accent)
+                        NavigationLink {
+                            ModuleBrowserView(module: module, client: store.client) { result in
+                                if let msg = result.message, !msg.isEmpty {
+                                    store.showToast(msg, isError: !result.ok)
+                                }
+                            }
+                        } label: {
+                            shortcutTile(
+                                icon: module.icon.isEmpty ? "square.grid.2x2.fill" : module.icon,
+                                tint: tint,
+                                title: module.title,
+                                subtitle: module.subtitle.isEmpty ? module.id : module.subtitle
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func moduleAccentColor(_ accent: String) -> Color {
+        switch accent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "amber", "yellow", "warning": return OpTheme.amber
+        case "sky", "blue", "info": return OpTheme.sky
+        case "crimson", "red", "danger": return OpTheme.crimson
+        default: return OpTheme.mint
+        }
     }
 
     // MARK: - Host Card
@@ -270,6 +331,63 @@ struct PulseView: View {
                                         }
                                     }
                                 }
+
+                                let isLowQuota = (prov.low_quota == true)
+                                    || ((prov.min_remaining_percent ?? 100) <= 15)
+                                    || prov.buckets.contains(where: { $0.remaining_percent <= 15 })
+                                if isLowQuota {
+                                    let fallback = prov.recommended_fallback
+                                        ?? store.usage?.recommended_fallback
+                                        ?? (prov.provider == "codex" ? "claude" : "codex")
+                                    let candidateRun = matchingRunForProvider(prov.provider)
+
+                                    Divider().overlay(OpTheme.hairline)
+
+                                    if let run = candidateRun {
+                                        Button {
+                                            Task { await triggerQuotaHandoff(provider: prov.provider, run: run, fallback: fallback) }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                if handoffBusyProvider == prov.provider {
+                                                    ProgressView().controlSize(.small).tint(OpTheme.canvas)
+                                                } else {
+                                                    Image(systemName: "arrow.triangle.swap")
+                                                        .font(.system(size: 12, weight: .bold))
+                                                }
+                                                Text("Handoff Active Run → \(fallback.uppercased())")
+                                                    .font(.system(size: 12, weight: .black, design: .monospaced))
+                                                Spacer()
+                                                Text(run.repo_name)
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .opacity(0.85)
+                                            }
+                                            .foregroundStyle(OpTheme.canvas)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(OpTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .disabled(handoffBusyProvider != nil)
+                                    } else {
+                                        Button {
+                                            store.selectedAgent = fallback
+                                            store.savePreferences()
+                                            store.showToast("Default agent switched to \(fallback.uppercased())")
+                                            Haptics.success()
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "arrow.triangle.swap")
+                                                    .font(.system(size: 12, weight: .bold))
+                                                Text("Switch Default → \(fallback.uppercased())")
+                                                    .font(.system(size: 12, weight: .black, design: .monospaced))
+                                                Spacer()
+                                            }
+                                            .foregroundStyle(OpTheme.amber)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(OpTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                    }
+                                }
                             } else if let err = prov.error, !err.isEmpty {
                                 Text(err)
                                     .font(.system(size: 11.5))
@@ -337,6 +455,29 @@ struct PulseView: View {
         if days > 0 { return "in \(days)d \(hours)h" }
         if hours > 0 { return "in \(hours)h \(mins)m" }
         return "in \(max(1, mins))m"
+    }
+
+    private func matchingRunForProvider(_ provider: String) -> AgentRun? {
+        let allRuns = store.runs + store.agentThreads.map(\.latest_run)
+        let matches: (AgentRun) -> Bool = { run in
+            run.agent == provider || (provider == "gemini" && run.agent == "agy")
+        }
+        if let active = allRuns.first(where: { $0.isActive && matches($0) }) {
+            return active
+        }
+        return allRuns.first(where: matches)
+    }
+
+    private func triggerQuotaHandoff(provider: String, run: AgentRun, fallback: String) async {
+        handoffBusyProvider = provider
+        defer { handoffBusyProvider = nil }
+        Haptics.firm()
+        do {
+            _ = try await store.handoffRun(runId: run.id, targetAgent: fallback)
+            store.selectedTab = .runs
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
     }
 
     // MARK: - Services Grid
@@ -437,7 +578,7 @@ struct PulseView: View {
 
             VStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("Action Button Shortcut", systemImage: "button.vertical.left.press.fill")
+                    Label("Action Button", systemImage: "button.vertical.left.press.fill")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(OpTheme.mint)
                     Text("Settings → Action Button → Shortcut → select **Ask Operator (Voice)**. One press anywhere launches instant voice command.")

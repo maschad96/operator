@@ -4,8 +4,11 @@ import UIKit
 
 struct CommandView: View {
     @EnvironmentObject private var store: OperatorStore
+    @EnvironmentObject private var voiceRouter: VoiceIntentRouter
     @StateObject private var speech = SpeechDictation()
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var isVoiceCommandSession = false
+    @AppStorage("operator.voiceAutoSpeak") private var autoSpeakVoiceReplies = true
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -22,10 +25,6 @@ struct CommandView: View {
 
                 if store.mode == .brain {
                     playbookStrip
-                        .padding(.bottom, 8)
-                } else {
-                    agentContextStrip
-                        .padding(.horizontal, 16)
                         .padding(.bottom, 8)
                 }
 
@@ -81,6 +80,8 @@ struct CommandView: View {
                         .padding(.vertical, 4)
                 }
 
+                voiceIntentOverlay
+
                 composerBar
             }
             .background(OpTheme.canvas)
@@ -89,11 +90,7 @@ struct CommandView: View {
         .onChange(of: store.shouldStartVoice, initial: true) { _, trigger in
             if trigger {
                 store.shouldStartVoice = false
-                if !speech.isRecording {
-                    speech.toggle { text in
-                        store.draftText = text
-                    }
-                }
+                startActionButtonVoiceSession()
             }
         }
         .onChange(of: selectedPhotoItem) { _, item in
@@ -230,7 +227,7 @@ struct CommandView: View {
 
     private var statusPillText: String {
         if store.isConnected {
-            return "Mac · \(store.activeModelShortLabel)"
+            return "Local · \(store.activeModelShortLabel)"
         }
         if store.isTailscaleError {
             return "Tailscale Off — Tap"
@@ -298,6 +295,33 @@ struct CommandView: View {
             } else {
                 HStack(spacing: 6) {
                     effortMenuPill
+                    Button {
+                        store.showProjectExplorer = true
+                        Haptics.tap()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(OpTheme.amber)
+                            Text("\(store.selectedAgent.uppercased()) · \(store.selectedWorkspaceLabel)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                            Text(store.agentExecutionMode == "execute" ? "EXEC" : "PLAN")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.22),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky)
+                        }
+                        .foregroundStyle(OpTheme.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(OpTheme.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
+                    }
                     Menu {
                         Picker("Agent", selection: $store.selectedAgent) {
                             ForEach(store.availableAgents, id: \.self) { a in
@@ -310,57 +334,15 @@ struct CommandView: View {
                             Label("Execute (Edit & Run)", systemImage: "bolt.fill").tag("execute")
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(store.selectedAgent.uppercased())
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .foregroundStyle(OpTheme.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(OpTheme.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(OpTheme.muted)
+                            .frame(width: 28, height: 28)
+                            .background(OpTheme.surface, in: Circle())
+                            .overlay(Circle().strokeBorder(OpTheme.hairline, lineWidth: 1))
                     }
                 }
             }
-        }
-    }
-
-    private var agentContextStrip: some View {
-        Button {
-            store.showProjectExplorer = true
-            Haptics.tap()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(OpTheme.amber)
-                Text(store.selectedWorkspaceLabel)
-                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OpTheme.ink)
-                    .lineLimit(1)
-                Spacer()
-                Text(store.agentExecutionMode == "execute" ? "EXEC" : "PLAN")
-                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        (store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.22),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(store.agentExecutionMode == "execute" ? OpTheme.amber : OpTheme.sky)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(OpTheme.muted.opacity(0.7))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(OpTheme.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
         }
     }
 
@@ -385,8 +367,6 @@ struct CommandView: View {
         } label: {
             Text(lvl.shortLabel)
                 .font(.system(size: 10, weight: .black, design: .monospaced))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(tint)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
@@ -431,7 +411,7 @@ struct CommandView: View {
                 Text("Operator Command")
                     .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(OpTheme.ink)
-                Text("Local Mac models, optional Markdown vault, and live coding agents — one thumb away.")
+                Text("Local models, optional notes vault, and live coding agents — one thumb away.")
                     .font(.system(size: 14))
                     .foregroundStyle(OpTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -439,9 +419,8 @@ struct CommandView: View {
             .padding(.top, 10)
 
             VStack(spacing: 10) {
-                starterRow(icon: "sparkles", title: "Analyze a business or technical problem", subtitle: "Fast local reasoning with adjustable effort") {
-                    store.playbook = .general
-                    composerFocused = true
+                starterRow(icon: "square.grid.2x2", title: "Browse Hub modules & status", subtitle: "Live repo health, vault inbox, and custom modules") {
+                    store.selectedTab = .pulse
                 }
                 starterRow(icon: "link", title: "Distill a SaaS landing page or X link", subtitle: "Paste URL — pull signal & SaaS pitch angle") {
                     store.playbook = .distillURL
@@ -537,6 +516,38 @@ struct CommandView: View {
     // MARK: - Bottom Composer
     private var composerBar: some View {
         VStack(spacing: 8) {
+            if store.mode == .agent && store.agentExecutionMode == "execute" && store.selectedProjectIsMobile {
+                HStack(spacing: 8) {
+                    Image(systemName: "iphone.and.arrow.forward")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(store.autoDeployMobile ? OpTheme.amber : OpTheme.muted)
+                    Toggle(isOn: $store.autoDeployMobile) {
+                        HStack(spacing: 6) {
+                            Text("Install on phone when done")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(OpTheme.ink)
+                            if let plat = store.selectedProjectMobilePlatform, !plat.isEmpty {
+                                Text(plat.uppercased())
+                                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                                    .foregroundStyle(OpTheme.amber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(OpTheme.amber.opacity(0.16), in: Capsule())
+                            }
+                        }
+                    }
+                    .tint(OpTheme.amber)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(OpTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(store.autoDeployMobile ? OpTheme.amber.opacity(0.45) : OpTheme.hairline, lineWidth: 1)
+                )
+                .padding(.horizontal, 12)
+            }
+
             if store.attachedImage != nil || store.attachedURL != nil {
                 HStack(spacing: 8) {
                     if let img = store.attachedImage {
@@ -581,7 +592,7 @@ struct CommandView: View {
             if speech.isRecording {
                 HStack(spacing: 10) {
                     Circle().fill(OpTheme.crimson).frame(width: 8, height: 8)
-                    Text("Listening…")
+                    Text(isVoiceCommandSession ? "Voice Command · Listening…" : "Listening…")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(OpTheme.ink)
                     GeometryReader { geo in
@@ -592,7 +603,7 @@ struct CommandView: View {
                     }
                     .frame(height: 12)
                     Button("Done") {
-                        speech.stop()
+                        finishSpeechRecording()
                     }
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(OpTheme.mint)
@@ -652,8 +663,13 @@ struct CommandView: View {
                     Spacer()
 
                     Button {
-                        speech.toggle { text in
-                            store.draftText = text
+                        if speech.isRecording {
+                            finishSpeechRecording()
+                        } else {
+                            isVoiceCommandSession = false
+                            speech.toggle { text in
+                                store.draftText = text
+                            }
                         }
                     } label: {
                         Image(systemName: speech.isRecording ? "stop.fill" : "mic.fill")
@@ -705,6 +721,217 @@ struct CommandView: View {
         }
         .padding(.top, 8)
         .background(OpTheme.canvas)
+    }
+
+    // MARK: - R6: Voice OS Intent Cards & Routing
+
+    @ViewBuilder
+    private var voiceIntentOverlay: some View {
+        if voiceRouter.isRouting {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small).tint(OpTheme.mint)
+                Text("Routing voice command…")
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(OpTheme.ink)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .opCard(radius: 14, stroke: OpTheme.mint.opacity(0.35))
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        } else if let staged = voiceRouter.stagedCommand, voiceRouter.lastReply?.intent == "stage_exec" {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("STAGED EXEC")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .foregroundStyle(OpTheme.canvas)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(OpTheme.amber, in: Capsule())
+                    Text("\(staged.agent.uppercased()) · \(staged.workspace.components(separatedBy: "/").last ?? staged.workspace)")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(OpTheme.amber)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        voiceRouter.clearResult()
+                        Haptics.tap()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(OpTheme.muted)
+                    }
+                }
+
+                Text(staged.prompt)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(OpTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await store.confirmStagedVoiceRun(staged) }
+                    } label: {
+                        Label("Confirm & Run EXEC", systemImage: "bolt.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OpTheme.amber, in: Capsule())
+                    }
+
+                    Button {
+                        store.mode = .agent
+                        store.agentExecutionMode = "execute"
+                        store.selectedAgent = staged.agent
+                        let wsLabel = staged.workspace.components(separatedBy: "/").last ?? staged.workspace
+                        store.selectWorkspace(path: staged.workspace, label: wsLabel)
+                        store.draftText = staged.prompt
+                        voiceRouter.clearResult()
+                        composerFocused = true
+                    } label: {
+                        Text("Edit")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(OpTheme.ink)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(OpTheme.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
+                    }
+
+                    Button {
+                        voiceRouter.clearResult()
+                        Haptics.tap()
+                    } label: {
+                        Text("Cancel")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(OpTheme.muted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                    }
+                }
+            }
+            .padding(14)
+            .opCard(radius: 16, stroke: OpTheme.amber.opacity(0.45))
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        } else if let reply = voiceRouter.lastReply {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(voiceIntentBadgeLabel(reply.intent))
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .foregroundStyle(OpTheme.canvas)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(OpTheme.mint, in: Capsule())
+                    Text("\(reply.provider) · \(reply.latency_ms)ms")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(OpTheme.muted)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        if voiceRouter.isSpeaking {
+                            voiceRouter.stopSpeaking()
+                        } else {
+                            let spoken = reply.spoken_summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                            voiceRouter.speak(spoken.isEmpty ? reply.reply : spoken)
+                        }
+                        Haptics.tap()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: voiceRouter.isSpeaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(voiceRouter.isSpeaking ? "Stop" : "Speak")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(voiceRouter.isSpeaking ? OpTheme.amber : OpTheme.mint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(OpTheme.elevated, in: Capsule())
+                    }
+                    Button {
+                        autoSpeakVoiceReplies.toggle()
+                        Haptics.tap()
+                    } label: {
+                        Image(systemName: autoSpeakVoiceReplies ? "waveform.badge.mic" : "speaker.slash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(autoSpeakVoiceReplies ? OpTheme.sky : OpTheme.muted)
+                    }
+                    .accessibilityLabel("Toggle auto readout")
+                    Button {
+                        voiceRouter.stopSpeaking()
+                        voiceRouter.clearResult()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(OpTheme.muted)
+                    }
+                }
+
+                Text(reply.reply)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(OpTheme.ink)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .opCard(radius: 16, stroke: OpTheme.mint.opacity(0.35))
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        }
+    }
+
+    private func voiceIntentBadgeLabel(_ intent: String) -> String {
+        switch intent {
+        case "summarize_url": return "SUMMARY"
+        case "capture_note": return "NOTE SAVED"
+        case "status_query": return "STATUS"
+        case "stage_exec": return "STAGED EXEC"
+        default: return "VOICE REPLY"
+        }
+    }
+
+    private func startActionButtonVoiceSession() {
+        guard !speech.isRecording else { return }
+        voiceRouter.stopSpeaking()
+        voiceRouter.clearResult()
+        isVoiceCommandSession = true
+        Task {
+            await speech.start(
+                autoEndpointDelay: 1.4,
+                onUpdate: { text in
+                    store.draftText = text
+                },
+                onAutoEndpoint: { finalText in
+                    Task {
+                        await routeVoiceTranscript(finalText)
+                    }
+                }
+            )
+        }
+    }
+
+    private func finishSpeechRecording() {
+        let wasVoiceCommand = isVoiceCommandSession
+        let captured = store.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        speech.stop()
+        if wasVoiceCommand {
+            isVoiceCommandSession = false
+            if !captured.isEmpty {
+                Task { await routeVoiceTranscript(captured) }
+            }
+        }
+    }
+
+    private func routeVoiceTranscript(_ transcript: String) async {
+        isVoiceCommandSession = false
+        let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        store.draftText = ""
+        let resp = await store.routeVoiceCommand(transcript: clean)
+        if resp.intent != "stage_exec" && autoSpeakVoiceReplies {
+            let spoken = resp.spoken_summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            voiceRouter.speak(spoken.isEmpty ? resp.reply : spoken)
+        }
     }
 }
 

@@ -36,6 +36,10 @@ targets:
         LSRequiresIPhoneOS: true
         NSMicrophoneUsageDescription: Operator uses the microphone for instant voice commands and dictation to your Mac AI hub.
         NSSpeechRecognitionUsageDescription: Operator transcribes your voice commands into prompts for your Mac AI hub.
+        NSCameraUsageDescription: Scan Hub QR pairing codes
+        NSSupportsLiveActivities: true
+        UIBackgroundModes:
+          - remote-notification
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UILaunchScreen: {}
@@ -46,6 +50,10 @@ targets:
           - UIInterfaceOrientationPortrait
     entitlements:
       path: Operator/Operator.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.operator
+        aps-environment: development
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.operator
@@ -84,6 +92,9 @@ targets:
               NSExtensionActivationSupportsImageWithMaxCount: 1
     entitlements:
       path: OperatorShare/OperatorShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.operator
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.operator.share
@@ -109,6 +120,9 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
       path: OperatorWidget/OperatorWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.operator
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.operator.widget

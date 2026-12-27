@@ -4,7 +4,7 @@ public struct WidgetSnapshot: Codable, Sendable {
     public let online: Bool
     public let activeRuns: Int
     public let ramPercent: Int
-    public let projectsCount: Int
+    public let leadsCount: Int
     public let modelLabel: String
     public let updatedAt: Date
 

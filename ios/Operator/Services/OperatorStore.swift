@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -45,11 +46,25 @@ final class OperatorStore: ObservableObject {
     @Published var selectedWorkspace: String = OperatorConfig.defaultWorkspace
     @Published var selectedWorkspaceLabel: String = OperatorConfig.defaultWorkspace.components(separatedBy: "/").last ?? OperatorConfig.defaultWorkspace
     @Published var agentExecutionMode: String = "plan" // "plan" | "execute"
+    @Published var autoDeployMobile: Bool = false
     @Published var useVault: Bool = OperatorConfig.useVault
     @Published var draftText = ""
     @Published var attachedURL: String?
     @Published var attachedImage: UIImage?
     @Published var attachedImageBase64: String?
+
+    // R2: Approvals
+    @Published var pendingApprovals: [ApprovalItem] = []
+
+    // R4: Mobile Builds
+    @Published var mobileBuilds: [MobileBuildItem] = []
+
+    // R5: Declarative Hub Modules
+    @Published var modules: [ModuleMeta] = []
+    @Published var isLoadingModules = false
+
+    // R6: Voice OS Router
+    let voiceRouter = VoiceIntentRouter()
 
     // Brain Conversation
     @Published var messages: [ChatBubble] = []
@@ -72,8 +87,64 @@ final class OperatorStore: ObservableObject {
     @Published var toastMessage: String?
     @Published var toastIsError = false
     private var toastTask: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
 
     let client = HubClient.shared
+
+    init() {
+        NotificationManager.shared.$pendingApprovals
+            .receive(on: RunLoop.main)
+            .sink { [weak self] items in
+                self?.pendingApprovals = items
+            }
+            .store(in: &cancellables)
+        configureNotificationHooks()
+    }
+
+    private func configureNotificationHooks() {
+        NotificationManager.shared.onRunLifecycleEvent = { [weak self] event in
+            guard let self else { return }
+            Task {
+                await self.refreshRunsAndThreads()
+                if event.type == "run_completed" {
+                    await self.refreshPulse()
+                }
+            }
+        }
+        NotificationManager.shared.onApprovalResolvedEvent = { [weak self] _, decision in
+            guard let self else { return }
+            self.showToast("Approval \(decision)")
+            Task { await self.refreshRunsAndThreads() }
+        }
+        NotificationManager.shared.onBuildUpdateEvent = { [weak self] event in
+            guard let self else { return }
+            if let status = event.payload.status, ["installed", "ota_ready", "failed"].contains(status) {
+                let app = event.payload.app_name ?? "Mobile build"
+                self.showToast("\(app): \(status)", isError: status == "failed")
+            }
+            Task { await self.listMobileBuilds() }
+        }
+    }
+
+    var selectedProject: RepoInfo? {
+        allProjects.first { $0.path == selectedWorkspace || $0.name == selectedWorkspace }
+    }
+
+    var selectedProjectIsMobile: Bool {
+        if let p = selectedProject {
+            if p.is_mobile == true || p.mobile_platform != nil { return true }
+            if let markers = p.markers,
+               markers.contains(where: { ["iOS", "XcodeGen", "Android", "React Native"].contains($0) }) {
+                return true
+            }
+        }
+        let lower = selectedWorkspaceLabel.lowercased()
+        return lower.contains("ios") || lower.contains("android")
+    }
+
+    var selectedProjectMobilePlatform: String? {
+        selectedProject?.mobile_platform
+    }
 
     var activeRunsCount: Int {
         if !agentThreads.isEmpty {
@@ -112,12 +183,35 @@ final class OperatorStore: ObservableObject {
             showPairing = true
             return
         }
+        NotificationManager.shared.connectStream(client: client)
         async let p: Void = refreshPulse()
         async let m: Void = refreshModels()
         async let pr: Void = refreshProjects()
         async let r: Void = refreshRunsAndThreads()
         async let u: Void = refreshUsage()
-        _ = await (p, m, pr, r, u)
+        async let mod: Void = refreshModules()
+        async let app: Void = refreshPendingApprovals()
+        _ = await (p, m, pr, r, u, mod, app)
+    }
+
+    func refreshModules() async {
+        guard OperatorConfig.isConfigured else { return }
+        isLoadingModules = true
+        defer { isLoadingModules = false }
+        if let list = try? await client.listModules() {
+            modules = list
+        }
+    }
+
+    func refreshPendingApprovals() async {
+        await NotificationManager.shared.refreshPendingApprovals(client: client)
+        pendingApprovals = NotificationManager.shared.pendingApprovals
+    }
+
+    func decideApproval(approvalId: String, decision: String) async {
+        await NotificationManager.shared.decideApproval(approvalId: approvalId, decision: decision, client: client)
+        pendingApprovals = NotificationManager.shared.pendingApprovals
+        await refreshRunsAndThreads()
     }
 
     func refreshUsage(force: Bool = false) async {
@@ -149,20 +243,49 @@ final class OperatorStore: ObservableObject {
         Haptics.tap()
     }
 
-    func handleDeepLink(_ url: URL) {
-        guard url.scheme == "operator" else { return }
-        switch url.host {
+    func handleDeepLink(_ url: URL) async {
+        guard url.scheme?.lowercased() == "operator" else { return }
+        let host = url.host?.lowercased() ?? ""
+        switch host {
+        case "pair":
+            guard let parsed = QRScannerView.parsePairingPayload(url.absoluteString) else {
+                showToast("Invalid pairing link", isError: true)
+                showPairing = true
+                return
+            }
+            do {
+                _ = try await client.checkDevice(baseURL: parsed.url, token: parsed.token)
+                OperatorConfig.hubURL = parsed.url
+                OperatorConfig.bearerToken = parsed.token
+                showPairing = false
+                showToast("Paired with Mac Operator Hub")
+                await bootstrap()
+            } catch {
+                showToast("Pairing check failed: \(error.localizedDescription)", isError: true)
+                showPairing = true
+            }
         case "voice":
             selectedTab = .command
             shouldStartVoice = true
         case "command":
             selectedTab = .command
-        case "runs":
+        case "run":
+            let runID = url.pathComponents.first(where: { $0 != "/" }) ?? ""
+            if !runID.isEmpty {
+                selectedRunID = runID
+            }
             selectedTab = .runs
-            Task { await refreshRunsAndThreads() }
+            await refreshRunsAndThreads()
+        case "runs":
+            let runID = url.pathComponents.first(where: { $0 != "/" }) ?? ""
+            if !runID.isEmpty {
+                selectedRunID = runID
+            }
+            selectedTab = .runs
+            await refreshRunsAndThreads()
         case "pulse":
             selectedTab = .pulse
-            Task { await refreshPulse() }
+            await refreshPulse()
         default:
             break
         }
@@ -191,12 +314,14 @@ final class OperatorStore: ObservableObject {
             isConnected = true
             isTailscaleError = false
             connectionError = nil
+            let leadsVal = p.services.first(where: { $0.id == "pipeline" })?.detail
+                .components(separatedBy: CharacterSet.decimalDigits.inverted).joined() ?? "0"
             WidgetSnapshot.save(
                 WidgetSnapshot(
                     online: true,
                     activeRuns: p.active_runs,
                     ramPercent: p.host.memory.percent,
-                    projectsCount: p.repos.count,
+                    leadsCount: Int(leadsVal) ?? 0,
                     modelLabel: activeModelShortLabel,
                     updatedAt: Date()
                 )
@@ -214,7 +339,7 @@ final class OperatorStore: ObservableObject {
                     online: false,
                     activeRuns: activeRunsCount,
                     ramPercent: pulse?.host.memory.percent ?? 0,
-                    projectsCount: allProjects.count,
+                    leadsCount: 0,
                     modelLabel: "Offline",
                     updatedAt: Date()
                 )
@@ -234,13 +359,52 @@ final class OperatorStore: ObservableObject {
         guard OperatorConfig.isConfigured else { return }
         isLoadingRuns = true
         defer { isLoadingRuns = false }
+        let previouslyActiveIDs = Set(runs.filter(\.isActive).map(\.id))
         async let r = try? client.fetchRuns()
         async let at = try? client.fetchAgentThreads()
         async let t = try? client.fetchThreads()
         let (runsRes, agentThreadsRes, threadsRes) = await (r, at, t)
-        if let runsRes { runs = runsRes }
+        if let runsRes {
+            runs = runsRes
+            for run in runsRes where run.isActive {
+                NotificationManager.shared.startOrUpdateLiveActivity(
+                    for: run,
+                    phase: run.mode == "execute" ? "Executing" : "Planning",
+                    progress: run.status == "queued" ? 0.15 : 0.45,
+                    elapsedSeconds: Self.elapsedSeconds(for: run),
+                    screenshotCount: run.artifacts.count,
+                    dirtyCount: 0,
+                    lastLine: run.summary.isEmpty ? run.prompt : run.summary
+                )
+            }
+            for oldID in previouslyActiveIDs {
+                if let finished = runsRes.first(where: { $0.id == oldID && !$0.isActive }) {
+                    NotificationManager.shared.endLiveActivity(
+                        runId: finished.id,
+                        status: finished.status,
+                        screenshotCount: finished.artifacts.count,
+                        dirtyCount: 0,
+                        summary: finished.summary
+                    )
+                }
+            }
+        }
         if let agentThreadsRes { agentThreads = agentThreadsRes }
         if let threadsRes { threads = threadsRes }
+    }
+
+    static func elapsedSeconds(for run: AgentRun) -> Int {
+        let formatter = ISO8601DateFormatter()
+        let dateStr = run.started_at ?? run.created_at
+        if let start = formatter.date(from: dateStr) {
+            return max(0, Int(Date().timeIntervalSince(start)))
+        }
+        let fracFormatter = ISO8601DateFormatter()
+        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let start = fracFormatter.date(from: dateStr) {
+            return max(0, Int(Date().timeIntervalSince(start)))
+        }
+        return 0
     }
 
     func attachImage(_ image: UIImage) {
@@ -322,7 +486,7 @@ final class OperatorStore: ObservableObject {
             .map { ["role": $0.role, "content": $0.content] }
 
         isStreaming = true
-        streamingStatus = hadImage ? "Routing vision model…" : "Thinking locally…"
+        streamingStatus = hadImage ? "Routing vision model…" : "Thinking on your Mac…"
 
         activeStreamTask?.cancel()
         activeStreamTask = Task {
@@ -405,28 +569,257 @@ final class OperatorStore: ObservableObject {
         }
     }
 
-    func dispatchAgent(prompt: String, workspaceOverride: String? = nil, modeOverride: String? = nil) async {
-        let ws = workspaceOverride ?? selectedWorkspace
-        let runMode = modeOverride ?? agentExecutionMode
+    func dispatchAgent(
+        prompt: String,
+        workspaceOverride: String? = nil,
+        modeOverride: String? = nil,
+        autoDeploy: Bool? = nil
+    ) async {
+        await startRun(
+            agent: selectedAgent,
+            prompt: prompt,
+            workspace: workspaceOverride ?? selectedWorkspace,
+            mode: modeOverride ?? agentExecutionMode,
+            autoDeploy: autoDeploy ?? (autoDeployMobile && (modeOverride ?? agentExecutionMode) == "execute" && selectedProjectIsMobile)
+        )
+    }
+
+    func startRun(
+        agent: String,
+        prompt: String,
+        workspace: String,
+        mode: String,
+        effort: String? = nil,
+        autoDeploy: Bool = false
+    ) async {
         guard !prompt.isEmpty else { return }
         Haptics.firm()
         do {
             let run = try await client.startAgentRun(
-                agent: selectedAgent,
+                agent: agent,
                 prompt: prompt,
-                workspace: ws,
-                mode: runMode,
-                effort: selectedEffort
+                workspace: workspace,
+                mode: mode,
+                effort: effort ?? selectedEffort,
+                autoDeploy: autoDeploy,
+                requireApprovalForRisky: mode == "execute"
             )
             draftText = ""
             runs.insert(run, at: 0)
             selectedRunID = run.id
             selectedTab = .runs
+            NotificationManager.shared.startOrUpdateLiveActivity(
+                for: run,
+                phase: mode == "execute" ? "Executing" : "Planning",
+                progress: 0.12,
+                elapsedSeconds: 0,
+                screenshotCount: 0,
+                dirtyCount: 0,
+                lastLine: prompt
+            )
             Task { await refreshRunsAndThreads() }
             showToast("Dispatched \(run.agent.uppercased()) in \(run.repo_name)")
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
+    }
+
+    // MARK: - R1 / R3 / R4 / R6 / R7 Operations
+
+    @discardableResult
+    func followupAgentRun(
+        runId: String,
+        prompt: String,
+        mode: String? = nil,
+        effort: String? = nil,
+        referenceRunID: String? = nil,
+        imageBase64: String? = nil,
+        annotations: [AnnotationPin]? = nil,
+        autoDeploy: Bool? = nil
+    ) async throws -> AgentRun {
+        let effectiveMode = mode ?? runs.first(where: { $0.id == runId })?.mode ?? "plan"
+        let next = try await client.followupAgentRun(
+            id: runId,
+            prompt: prompt,
+            mode: mode,
+            effort: effort ?? selectedEffort,
+            referenceRunID: referenceRunID,
+            imageBase64: imageBase64,
+            annotations: annotations,
+            autoDeploy: autoDeploy ?? false,
+            requireApprovalForRisky: effectiveMode == "execute"
+        )
+        runs.insert(next, at: 0)
+        NotificationManager.shared.startOrUpdateLiveActivity(
+            for: next,
+            phase: (next.mode == "execute") ? "Executing" : "Planning",
+            progress: 0.12,
+            elapsedSeconds: 0,
+            screenshotCount: 0,
+            dirtyCount: 0,
+            lastLine: prompt
+        )
+        Task { await refreshRunsAndThreads() }
+        return next
+    }
+
+    @discardableResult
+    func followupWithAnnotation(
+        runId: String,
+        prompt: String,
+        imageBase64: String,
+        annotations: [AnnotationPin],
+        autoDeploy: Bool? = nil
+    ) async throws -> AgentRun {
+        let next = try await followupAgentRun(
+            runId: runId,
+            prompt: prompt,
+            mode: "execute",
+            imageBase64: imageBase64,
+            annotations: annotations,
+            autoDeploy: autoDeploy
+        )
+        showToast("Sent annotation to \(next.agent.uppercased())")
+        return next
+    }
+
+    func commitRun(
+        runId: String,
+        message: String,
+        push: Bool,
+        createPR: Bool = false,
+        prTitle: String? = nil,
+        prBody: String? = nil,
+        baseBranch: String? = nil
+    ) async throws -> CommitResultResponse {
+        try await commitWorkspace(
+            runId: runId,
+            message: message,
+            push: push,
+            createPR: createPR,
+            prTitle: prTitle,
+            prBody: prBody,
+            baseBranch: baseBranch
+        )
+    }
+
+    func commitWorkspace(
+        runId: String,
+        message: String,
+        push: Bool,
+        createPR: Bool = false,
+        prTitle: String? = nil,
+        prBody: String? = nil,
+        baseBranch: String? = nil
+    ) async throws -> CommitResultResponse {
+        let res = try await client.commitWorkspace(
+            runId: runId,
+            message: message,
+            push: push,
+            createPR: createPR,
+            prTitle: prTitle,
+            prBody: prBody,
+            baseBranch: baseBranch
+        )
+        Task {
+            await refreshRunsAndThreads()
+            await refreshProjects(forceRefresh: true)
+        }
+        return res
+    }
+
+    func listMobileBuilds(workspace: String? = nil, runId: String? = nil) async {
+        guard OperatorConfig.isConfigured else { return }
+        if let list = try? await client.listMobileBuilds(workspace: workspace, runId: runId) {
+            mobileBuilds = list
+        }
+    }
+
+    func reinstallBuild(buildId: String, launch: Bool = true) async throws -> MobileBuildReinstallResponse {
+        let resp = try await client.reinstallMobileBuild(buildId: buildId, launch: launch)
+        await listMobileBuilds(workspace: resp.workspace, runId: resp.run_id)
+        if resp.status == "installed" {
+            showToast(resp.summary.isEmpty ? "Reinstalled build \(resp.id.prefix(6))" : resp.summary)
+        } else if resp.status == "ota_ready" {
+            showToast("OTA link ready for build \(resp.id.prefix(6))")
+        }
+        return resp
+    }
+
+    @discardableResult
+    func routeVoiceCommand(transcript: String) async -> VoiceRouteResponse {
+        let resp = await voiceRouter.route(
+            transcript: transcript,
+            client: client,
+            activeWorkspace: selectedWorkspace,
+            activeAgent: selectedAgent
+        )
+        voiceRouter.lastReply = resp
+        if resp.intent == "capture_note" {
+            Task { await refreshRunsAndThreads() }
+        } else if resp.intent == "status_query" {
+            Task { await refreshPulse() }
+        }
+        return resp
+    }
+
+    func confirmStagedVoiceRun(_ spec: StagedExecSpec) async {
+        voiceRouter.clearStagedCommand()
+        await startRun(
+            agent: spec.agent,
+            prompt: spec.prompt,
+            workspace: spec.workspace,
+            mode: "execute",
+            effort: selectedEffort,
+            autoDeploy: autoDeployMobile
+        )
+    }
+
+    @discardableResult
+    func reviewRun(runId: String, targetAgent: String? = nil) async throws -> AgentRun {
+        let review = try await client.reviewRun(runId: runId, targetAgent: targetAgent, effort: selectedEffort)
+        runs.insert(review, at: 0)
+        selectedRunID = review.id
+        Task { await refreshRunsAndThreads() }
+        showToast("Started \(review.agent.uppercased()) diff audit")
+        return review
+    }
+
+    @discardableResult
+    func handoffRun(runId: String, targetAgent: String, prompt: String? = nil) async throws -> AgentRun {
+        let next = try await client.handoffRun(
+            runId: runId,
+            targetAgent: targetAgent,
+            prompt: prompt,
+            effort: selectedEffort
+        )
+        runs.insert(next, at: 0)
+        selectedRunID = next.id
+        Task { await refreshRunsAndThreads() }
+        showToast("Handed off to \(next.agent.uppercased())")
+        return next
+    }
+
+    @discardableResult
+    func mergeWorktree(runId: String, cleanup: Bool = true) async throws -> WorktreeMergeResponse {
+        let res = try await client.mergeWorktree(runId: runId, cleanup: cleanup)
+        Task {
+            await refreshRunsAndThreads()
+            await refreshProjects(forceRefresh: true)
+        }
+        showToast("Merged \(res.source_branch) → \(res.target_branch)")
+        return res
+    }
+
+    @discardableResult
+    func deleteWorktree(runId: String) async throws -> WorktreeDeleteResponse {
+        let res = try await client.deleteWorktree(runId: runId)
+        Task {
+            await refreshRunsAndThreads()
+            await refreshProjects(forceRefresh: true)
+        }
+        showToast("Discarded worktree")
+        return res
     }
 
     func escalateToAgent(from text: String) {

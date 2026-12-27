@@ -180,6 +180,29 @@ def _fetch_gemini_usage_sync() -> dict[str, Any]:
     }
 
 
+_LOW_QUOTA_THRESHOLD = 15.0
+
+
+def _annotate_provider_quota(provider: dict[str, Any]) -> dict[str, Any]:
+    buckets = provider.get("buckets") or []
+    rems = [float(b["remaining_percent"]) for b in buckets if b.get("remaining_percent") is not None]
+    min_rem = round(min(rems), 1) if rems else None
+    low_quota = min_rem is not None and min_rem <= _LOW_QUOTA_THRESHOLD
+    provider["min_remaining_percent"] = min_rem
+    provider["low_quota"] = low_quota
+    provider["low_quota_threshold"] = _LOW_QUOTA_THRESHOLD
+    provider["recommended_fallback"] = None
+    return provider
+
+
+def _pick_fallback(provider_name: str, other_provider: dict[str, Any]) -> str:
+    other_name = str(other_provider.get("provider") or "")
+    other_ok = bool(other_provider.get("available")) and not bool(other_provider.get("low_quota"))
+    if other_ok and other_name and other_name != provider_name:
+        return other_name
+    return "claude"
+
+
 async def fetch_usage_limits(force: bool = False) -> dict[str, Any]:
     now = time.monotonic()
     if not force and _CACHE["data"] is not None and (now - _CACHE["ts"] < _CACHE_TTL):
@@ -189,9 +212,24 @@ async def fetch_usage_limits(force: bool = False) -> dict[str, Any]:
         asyncio.to_thread(_fetch_gemini_usage_sync),
         asyncio.to_thread(_fetch_codex_usage_sync),
     )
+    _annotate_provider_quota(gemini)
+    _annotate_provider_quota(codex)
+
+    if gemini["low_quota"]:
+        gemini["recommended_fallback"] = _pick_fallback("gemini", codex)
+    if codex["low_quota"]:
+        codex["recommended_fallback"] = _pick_fallback("codex", gemini)
+
+    providers = [gemini, codex]
+    low_providers = [p["provider"] for p in providers if p.get("low_quota")]
+    top_fallback = next((p["recommended_fallback"] for p in providers if p.get("recommended_fallback")), None)
+
     data = {
         "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "providers": [gemini, codex],
+        "providers": providers,
+        "low_quota_threshold": _LOW_QUOTA_THRESHOLD,
+        "low_quota_providers": low_providers,
+        "recommended_fallback": top_fallback,
     }
     _CACHE["ts"] = now
     _CACHE["data"] = data

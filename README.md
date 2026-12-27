@@ -68,7 +68,14 @@ Every screenshot below is captured directly from the open-source SwiftUI app run
 - **Kernel-enforced `PLAN` mode with live network:** Codex `plan` runs use an inline read-only permission profile with outbound network enabled (`permissions.plan_net`), so agents can check live GitHub (`git ls-remote`, `gh api`) and docs while filesystem writes stay blocked by the sandbox.
 - **Visual proof after every UI run:** Any `.png`, `.jpg`, `.jpeg`, or `.webp` created or referenced during a run is automatically captured, served through an authenticated endpoint, and viewable in a native `UIScrollView` pinch-zoom/pan/swipe lightbox.
 - **Ship from your thumb:** 1-tap `Commit (N)` auto-drafts concise, specific lowercase Conventional Commits using a fast non-thinking local Ollama model (`qwen3.5:9b`, falling back gracefully if unavailable) and optionally pushes upstream.
-- **1-tap signed iOS build & install:** When an agent finishes working on an iOS workspace (`project.yml`, `.xcodeproj`, or `.xcworkspace`), tap **`Install`** right inside the chat to build, sign (automatically injecting `OPERATOR_APPLE_TEAM_ID` if the project omits `DEVELOPMENT_TEAM`), and push directly over USB/Wi-Fi via `devicectl` — or fall back to an expiring Ad-Hoc `itms-services://` OTA install over private Tailscale HTTPS when away from home.
+- **1-tap signed iOS build & install + rollback:** When an agent finishes working on a mobile workspace (`project.yml`, `.xcodeproj`, `.xcworkspace`, Android, or React Native), toggle **`Install when done`** on `EXEC` runs or tap **`Install`** right inside the chat to build, sign (automatically injecting `OPERATOR_APPLE_TEAM_ID` if omitted), push over USB/Wi-Fi via `devicectl` or serve an expiring Ad-Hoc `itms-services://` OTA `.ipa` / `.apk` — keeping the last 5 builds for 1-tap rollback.
+- **Live Preview + visual annotation loop:** Proxy a local dev server (`:3000`, `:5173`, etc.) over an expiring tailnet route straight inside `RunDetailView`, drop numbered pins/drawings onto screenshots or live previews, and send them right back to the agent as follow-up context.
+- **Lock-screen loop & approval gates:** Live SSE notifications + optional APNs/Live Activities (Dynamic Island progress), plus interactive **`Allow` / `Deny`** approval cards for risky operations (`push`, `delete`, `deploy`, `migration`).
+- **Inline diffs, before/after compare & 1-tap PR:** Review per-file unified diffs inside `CommitSheet`, drag a before/after slider across UI screenshots when baseline images exist, and open a PR directly via `gh pr create`.
+- **Declarative Hub modules (zero Xcode):** Drop a lightweight Python module into `hub/modules/` (schema: KPI cards, searchable lists, multi-facet filters, actions, detail sheets) and it renders natively in SwiftUI without rebuilding the iOS app. Includes `repo_health` and `vault_inbox` out of the box.
+- **Action Button Voice OS:** Routes spoken commands via a fast local Ollama model (with deterministic rule fallback) straight to `stage_exec` (1-tap confirm), `summarize_url`, `capture_note`, `status_query`, or `brain_ask`.
+- **Cross-agent review, quota failover & automatic worktrees:** 1-tap **`Review diff`** with another agent, quota-aware handoffs when a provider nears 0% left, and automatic isolated Git worktrees when concurrent `EXEC` runs target the same repo.
+- **5-second setup (`operator up` + QR pairing):** Single CLI command checks dependencies, starts the Hub, configures `tailscale serve`, checks agent CLIs & signing certs, and prints an ISO 18004 Unicode QR code to scan right inside **PairingSheet**.
 - **One-press Action Button & Extensions:** Includes `Ask Operator (Voice)` (`AppIntents`), a **Share Sheet extension** (send URLs, text, or screenshots straight to the Hub), and **Home/Lock Screen widgets**.
 - **Built-in guardrails:** Read-only `PhotosPicker` access (no media library deletion APIs anywhere), safety preamble injected on every agent run, constant-time bearer auth, sliding-window rate limits, path confinement, and SSRF-guarded URL previews.
 
@@ -117,15 +124,22 @@ operator/
 │   │   ├── config.py      # Env-driven Settings & token bootstrap
 │   │   ├── agents.py      # Headless runner, session resume, plan_net, artifact capture
 │   │   ├── brain.py       # Playbooks, TensorFold/Ollama SSE streaming, <think> stripping
-│   │   ├── git_ops.py     # Remote URL normalization, Conventional Commit auto-draft & commit
-│   │   ├── ios_deploy.py  # Signed iOS build/install via devicectl + expiring Tailscale HTTPS OTA
+│   │   ├── git_ops.py        # Remote URL normalization, Conventional Commit auto-draft, PRs
+│   │   ├── ios_deploy.py     # Signed iOS/Android build/install, OTA, 5-build rollback
+│   │   ├── preview.py        # Expiring tailnet proxy for local web dev servers
+│   │   ├── notifications.py  # SSE event stream, optional APNs/Live Activities, approvals
+│   │   ├── modules_engine.py # Declarative Hub module loader & query/action runner
+│   │   ├── voice_router.py   # Fast local Voice OS intent router & fallback rules
+│   │   ├── worktrees.py      # Concurrent EXEC Git worktree isolation & merge/cleanup
+│   │   ├── cli.py            # `operator up` onboarding CLI + Unicode QR pairing code
 │   │   ├── projects.py    # Concurrent workspace scanner & + New Project scaffolding
 │   │   ├── usage.py       # Live Gemini (agy) & Codex rate-limit usage aggregator
 │   │   ├── vault.py       # Optional ranked Markdown/Obsidian search & Inbox/ capture
 │   │   ├── system.py      # Host metrics, service probes, CLI binary discovery
 │   │   ├── security.py    # Constant-time auth, rate limiter, path confinement, SSRF guard
 │   │   └── db.py          # SQLite WAL persistence & idempotent migrations
-│   ├── tests/test_hub.py  # Pytest suite (auth, SSRF, agents, git, artifacts, usage)
+│   ├── hub/modules/          # Drop-in declarative SwiftUI modules (repo_health, vault_inbox)
+│   ├── tests/                # Pytest suite (auth, SSRF, security edges, R1–R8 features)
 │   ├── .env.example
 │   ├── Dockerfile
 │   └── pyproject.toml
@@ -259,7 +273,7 @@ which tailscale xcodegen gh codex claude agy gemini || true
 cd hub
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest -q        # expect: 13 passed
+.venv/bin/pytest -q        # expect: 59 passed
 
 # 3. Configure environment (never commit .env or secrets)
 cp -n .env.example .env || true
@@ -320,6 +334,14 @@ xcodebuild -project Operator.xcodeproj -scheme Operator \
 | `OPERATOR_GITHUB_OWNERS` | `""` | Allowlist for `+ New Project`; auto-detected via `gh` when blank. |
 | `OPERATOR_IOS_DEVICE_UDID` | `""` | Optional physical iPhone UDID pin so `devicectl` installs always target your phone. |
 | `OPERATOR_APPLE_TEAM_ID` | `""` | Fallback Apple Developer Team ID injected when a project omits `DEVELOPMENT_TEAM` (also required for Ad-Hoc OTA exports). |
+| `OPERATOR_APNS_KEY_PATH` | `""` | Optional `.p8` APNs auth key path (leave blank for SSE/local notifications only). |
+| `OPERATOR_APNS_KEY_ID` | `""` | Optional Apple APNs Key ID. |
+| `OPERATOR_APNS_TEAM_ID` | `""` | Optional Apple Developer Team ID for APNs JWT signing. |
+| `OPERATOR_APNS_TOPIC` | `com.example.operator` | App bundle ID used for APNs & Live Activity topics. |
+| `OPERATOR_APNS_USE_SANDBOX` | `true` | Route APNs pushes to `api.sandbox.push.apple.com` vs production. |
+| `OPERATOR_MODULES_DIR` | `./hub/modules` | Directory scanned for drop-in declarative Hub modules. |
+| `OPERATOR_VOICE_MODEL` | `qwen3:4b` | Fast local Ollama model used by `/api/voice/route`. |
+| `OPERATOR_VOICE_TIMEOUT_S` | `2.5` | Timeout before falling back to deterministic voice routing rules. |
 | `OPERATOR_ALLOWED_ROOTS` | _(derived)_ | Absolute path confinement roots for git/commit/artifact endpoints. |
 | `OPERATOR_DB_PATH` | `./data/operator.sqlite` | SQLite WAL database path. |
 | `OPERATOR_SCRATCH_DIR` | `./scratch` | Default sandbox workspace for ad-hoc agent runs. |
@@ -355,6 +377,16 @@ All routes except `GET /api/health` require `Authorization: Bearer <token>`.
 | `POST /api/agents/runs/{id}/ios/install` | Queues signed build/install (`devicectl` push or Ad-Hoc OTA fallback); rate-limited. |
 | `GET /api/ios/builds/{build_id}` | Polls build progress, log tail, and expiring `itms-services://` OTA URL. |
 | `GET/HEAD /api/ios/ota/{token}/manifest.plist` · `app.ipa` | Token-gated OTA manifest & `.ipa` (no Bearer header because `itunesstored` can't send one; 192-bit token, 30m TTL, max 6 downloads). |
+| `GET/HEAD /api/mobile/ota/{token}/app.apk` | Token-gated expiring Android `.apk` OTA download. |
+| `GET /api/agents/runs/{id}/builds` · `GET /api/mobile/builds` · `POST /api/mobile/builds/{id}/reinstall` | Per-workspace 5-build history & 1-tap rollback reinstall. |
+| `GET/POST/DELETE /api/agents/runs/{id}/preview` · `/api/preview/{token}` | Expiring live dev-server preview session & reverse proxy. |
+| `GET /api/agents/runs/{id}/artifacts/{index}/before` | Baseline screenshot for before/after drag slider comparison. |
+| `POST /api/devices/push-token` · `GET /api/notifications/stream` | Register APNs/Live Activity tokens & subscribe to SSE lifecycle stream. |
+| `GET /api/approvals` · `POST /api/agents/runs/{id}/approvals` · `POST /api/approvals/{id}/decide` | Interactive Allow/Deny approval gates for risky actions. |
+| `GET/DELETE /api/agents/runs/{id}/worktree` · `POST .../worktree/merge` | Inspect, merge, or clean up isolated concurrent `EXEC` Git worktrees. |
+| `POST /api/agents/runs/{id}/review` · `POST .../handoff` | Cross-agent diff review & quota-aware session handoff. |
+| `GET /api/modules` · `GET /api/modules/{id}` · `POST /api/modules/{id}/actions/{action_id}` | Declarative Hub module discovery, multi-facet queries & actions. |
+| `POST /api/voice/route` | Fast local Voice OS intent classifier & immediate safe-action executor. |
 | `GET/POST /api/agents/codex/effort` | Reads/updates global `model_reasoning_effort` in `~/.codex/config.toml`. |
 | `GET /api/projects` · `POST /api/projects` | Concurrent project tree scan & `+ New Project` scaffold (`gh` optional). |
 | `GET /api/vault/search` · `POST /api/vault/capture` | Ranked search & atomic `Inbox/` capture (when `OPERATOR_VAULT_PATH` is set). |

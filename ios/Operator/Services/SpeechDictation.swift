@@ -56,6 +56,8 @@ final class SpeechDictation: ObservableObject {
     @Published var audioLevel: Float = 0.0
     @Published var errorMessage: String?
 
+    var onAutoEndpoint: (@MainActor (String) -> Void)?
+
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -63,6 +65,9 @@ final class SpeechDictation: ObservableObject {
     private var isStarting = false
     private var lastLevelDispatch: CFAbsoluteTime = 0
     private var onTranscriptUpdate: ((String) -> Void)?
+    private var activeAutoEndpointDelay: TimeInterval?
+    private var silenceTask: Task<Void, Never>?
+    private var lastSilenceTranscript = ""
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
 
     func toggle(onUpdate: @escaping (String) -> Void) {
@@ -73,7 +78,37 @@ final class SpeechDictation: ObservableObject {
         }
     }
 
+    func toggle(
+        autoEndpointDelay: TimeInterval?,
+        onUpdate: @escaping (String) -> Void,
+        onAutoEndpoint: (@MainActor (String) -> Void)? = nil
+    ) {
+        if isRecording {
+            stop()
+        } else {
+            Task {
+                await start(
+                    autoEndpointDelay: autoEndpointDelay,
+                    onUpdate: onUpdate,
+                    onAutoEndpoint: onAutoEndpoint
+                )
+            }
+        }
+    }
+
     func start(onUpdate: @escaping (String) -> Void) async {
+        await start(
+            autoEndpointDelay: nil,
+            onUpdate: onUpdate,
+            onAutoEndpoint: nil
+        )
+    }
+
+    func start(
+        autoEndpointDelay: TimeInterval?,
+        onUpdate: @escaping (String) -> Void,
+        onAutoEndpoint: (@MainActor (String) -> Void)? = nil
+    ) async {
         guard !isRecording, !isStarting else { return }
         isStarting = true
         defer { isStarting = false }
@@ -96,8 +131,11 @@ final class SpeechDictation: ObservableObject {
             return
         }
 
+        let callback = onAutoEndpoint ?? self.onAutoEndpoint
         stop()
         onTranscriptUpdate = onUpdate
+        activeAutoEndpointDelay = autoEndpointDelay
+        self.onAutoEndpoint = (autoEndpointDelay != nil) ? callback : nil
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -144,6 +182,7 @@ final class SpeechDictation: ObservableObject {
             audioEngine.prepare()
             try audioEngine.start()
             transcript = ""
+            lastSilenceTranscript = ""
             isRecording = true
             Haptics.firm()
 
@@ -153,10 +192,17 @@ final class SpeechDictation: ObservableObject {
                     if let text, self.isRecording {
                         self.transcript = text
                         self.onTranscriptUpdate?(text)
+                        self.scheduleSilenceEndpointIfNeeded(for: text)
                     }
                     if isFinal || errText != nil {
                         if self.isRecording {
+                            let finalText = self.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let shouldAutoEndpoint = isFinal && self.activeAutoEndpointDelay != nil && !finalText.isEmpty
+                            let callback = self.onAutoEndpoint
                             self.stop()
+                            if shouldAutoEndpoint {
+                                callback?(finalText)
+                            }
                         }
                     }
                 }
@@ -168,7 +214,33 @@ final class SpeechDictation: ObservableObject {
         }
     }
 
+    private func scheduleSilenceEndpointIfNeeded(for text: String) {
+        guard let delay = activeAutoEndpointDelay, delay > 0 else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Require at least 1 spoken word before arming the silence timer.
+        guard !trimmed.isEmpty, trimmed.split(whereSeparator: \.isWhitespace).count >= 1 else { return }
+        guard trimmed != lastSilenceTranscript else { return }
+        lastSilenceTranscript = trimmed
+
+        silenceTask?.cancel()
+        silenceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.isRecording else { return }
+            let finalText = self.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !finalText.isEmpty else { return }
+            let callback = self.onAutoEndpoint
+            self.stop()
+            callback?(finalText)
+        }
+    }
+
     func stop() {
+        silenceTask?.cancel()
+        silenceTask = nil
+        activeAutoEndpointDelay = nil
+        lastSilenceTranscript = ""
+        onAutoEndpoint = nil
+
         if audioEngine.isRunning {
             audioEngine.stop()
         }

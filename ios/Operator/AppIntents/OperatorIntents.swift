@@ -2,12 +2,14 @@ import AppIntents
 import Foundation
 
 struct OpenOperatorVoiceIntent: AppIntent {
-    static let title: LocalizedStringResource = "Ask Operator (Voice)"
+    static let title: LocalizedStringResource = "Voice Command"
     static let description = IntentDescription("Opens Operator right into live voice command mode. Ideal for the Action Button.")
     static let openAppWhenRun: Bool = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let defaults = UserDefaults(suiteName: OperatorConfig.appGroupID) ?? .standard
+        defaults.set(true, forKey: "pendingVoiceTrigger")
         NotificationCenter.default.post(name: .operatorTriggerVoice, object: nil)
         return .result()
     }
@@ -15,7 +17,7 @@ struct OpenOperatorVoiceIntent: AppIntent {
 
 struct AskOperatorBrainIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Operator Brain"
-    static let description = IntentDescription("Sends a prompt directly to your Mac's local AI brain and returns the reply.")
+    static let description = IntentDescription("Sends a prompt directly to your Mac's local model and returns the reply.")
     static let openAppWhenRun: Bool = false
 
     @Parameter(title: "Prompt")
@@ -62,9 +64,9 @@ struct DispatchOperatorAgentIntent: AppIntent {
     }
 }
 
-struct CaptureToObsidianIntent: AppIntent {
+struct CaptureToVaultIntent: AppIntent {
     static let title: LocalizedStringResource = "Save Note to Operator Vault"
-    static let description = IntentDescription("Saves a thought, snippet, or URL straight into your configured Mac notes vault Inbox.")
+    static let description = IntentDescription("Saves a thought, snippet, or URL straight into your Mac notes vault Inbox.")
     static let openAppWhenRun: Bool = false
 
     @Parameter(title: "Title")
@@ -97,11 +99,11 @@ struct OperatorShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: OpenOperatorVoiceIntent(),
             phrases: [
+                "Voice command in \(.applicationName)",
                 "Ask \(.applicationName)",
-                "Talk to \(.applicationName)",
-                "Voice command in \(.applicationName)"
+                "Talk to \(.applicationName)"
             ],
-            shortTitle: "Ask Operator",
+            shortTitle: "Voice Command",
             systemImageName: "waveform"
         )
         AppShortcut(
