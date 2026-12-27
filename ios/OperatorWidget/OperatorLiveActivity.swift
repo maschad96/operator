@@ -1,202 +1,250 @@
 import ActivityKit
 import SwiftUI
+import UIKit
 import WidgetKit
 
 struct OperatorLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: OperatorRunAttributes.self) { context in
             LockScreenBannerView(attributes: context.attributes, state: context.state)
-                .activityBackgroundTint(OpTheme.canvas.opacity(0.94))
-                .activitySystemActionForegroundColor(OpTheme.mint)
+                .activityBackgroundTint(OpTheme.canvas)
+                .activitySystemActionForegroundColor(OpTheme.ink)
                 .widgetURL(URL(string: "operator://runs/\(context.attributes.runId)"))
         } dynamicIsland: { context in
-            DynamicIsland {
+            let attributes = context.attributes
+            let state = context.state
+            let signal = statusSignal(state.status)
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    AgentBadgePill(agent: context.attributes.agent, status: context.state.status)
+                    AgentMark(agent: attributes.agent, status: state.status)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    HStack(spacing: 5) {
-                        StatusDot(status: context.state.status)
-                        Text(formatElapsed(context.state.elapsedSeconds))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                    }
+                    ElapsedTime(seconds: state.elapsedSeconds)
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    Text(phaseTitle(state))
+                        .font(OpFont.label)
+                        .foregroundStyle(signal.tint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(context.attributes.repoName)
-                                .font(.system(size: 13, weight: .bold))
+                    VStack(alignment: .leading, spacing: OpSpace.xs) {
+                        HStack(spacing: OpSpace.sm) {
+                            Text(attributes.repoName)
+                                .font(OpFont.label)
                                 .foregroundStyle(OpTheme.ink)
                                 .lineLimit(1)
-                            Text("·")
-                                .foregroundStyle(OpTheme.muted)
-                            Text(context.state.phase)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(statusColor(context.state.status))
-                                .lineLimit(1)
-                            Spacer()
-                            MetricsBadges(
-                                screenshotCount: context.state.screenshotCount,
-                                dirtyCount: context.state.dirtyCount
-                            )
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            RunMetrics(state: state)
+                                .layoutPriority(1)
                         }
-
-                        if !context.state.lastLine.isEmpty {
-                            Text(context.state.lastLine)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(OpTheme.muted)
-                                .lineLimit(1)
-                        } else if !context.attributes.promptPreview.isEmpty {
-                            Text(context.attributes.promptPreview)
-                                .font(.system(size: 11))
-                                .foregroundStyle(OpTheme.muted)
-                                .lineLimit(1)
-                        }
-
-                        ProgressBarStrip(progress: context.state.progress, status: context.state.status)
+                        RunDetailLine(state: state, prompt: attributes.promptPreview)
+                        ProgressBarStrip(progress: state.progress, signal: signal)
+                            .padding(.top, OpSpace.xs)
                     }
+                    .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 }
             } compactLeading: {
-                HStack(spacing: 4) {
-                    StatusDot(status: context.state.status)
-                    Text(agentShort(context.attributes.agent))
-                        .font(.system(size: 11, weight: .black, design: .monospaced))
-                        .foregroundStyle(OpTheme.ink)
-                }
+                AgentMark(agent: attributes.agent, status: state.status, compact: true)
             } compactTrailing: {
-                Text(formatElapsed(context.state.elapsedSeconds))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(statusColor(context.state.status))
+                ElapsedTime(seconds: state.elapsedSeconds, compactTint: signal.tint)
             } minimal: {
-                Image(systemName: statusIcon(context.state.status))
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(statusColor(context.state.status))
+                Image(systemName: statusIcon(state.status))
+                    .font(OpFont.label)
+                    .foregroundStyle(signal.tint)
+                    .accessibilityLabel(statusTitle(state.status))
             }
             .widgetURL(URL(string: "operator://runs/\(context.attributes.runId)"))
-            .keylineTint(statusColor(context.state.status))
+            .keylineTint(signal.tint)
         }
     }
 }
 
 private struct LockScreenBannerView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let attributes: OperatorRunAttributes
     let state: OperatorRunAttributes.ContentState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                AgentBadgePill(agent: attributes.agent, status: state.status)
+        let signal = statusSignal(state.status)
+        let status = statusTitle(state.status)
+        let phase = phaseTitle(state)
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            HStack(spacing: OpSpace.sm) {
                 Text(attributes.repoName)
-                    .font(.system(size: 14, weight: .bold))
+                    .font(OpFont.section)
                     .foregroundStyle(OpTheme.ink)
                     .lineLimit(1)
-                Spacer()
-                Text(state.phase.uppercased())
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .foregroundStyle(statusColor(state.status))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(statusColor(state.status).opacity(0.16), in: Capsule())
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                ElapsedTime(seconds: state.elapsedSeconds)
+                    .layoutPriority(1)
             }
 
-            if !state.lastLine.isEmpty {
-                Text(state.lastLine)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(OpTheme.ink.opacity(0.88))
-                    .lineLimit(2)
-            } else if !attributes.promptPreview.isEmpty {
-                Text(attributes.promptPreview)
-                    .font(.system(size: 12))
+            HStack(spacing: OpSpace.sm) {
+                OpStatusPill(status, signal: signal, systemImage: statusIcon(state.status))
+                    .layoutPriority(1)
+                if phase.caseInsensitiveCompare(status) != .orderedSame {
+                    Text(phase)
+                        .font(OpFont.label)
+                        .foregroundStyle(OpTheme.inkSecondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+
+            RunDetailLine(state: state, prompt: attributes.promptPreview, lines: typeSize > .large ? 1 : 2)
+            ProgressBarStrip(progress: state.progress, signal: signal)
+
+            HStack(spacing: OpSpace.sm) {
+                Text(attributes.agent.uppercased())
+                    .opTelemetry()
                     .foregroundStyle(OpTheme.muted)
                     .lineLimit(1)
-            }
-
-            ProgressBarStrip(progress: state.progress, status: state.status)
-
-            HStack(spacing: 12) {
-                Label(formatElapsed(state.elapsedSeconds), systemImage: "clock")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-
-                MetricsBadges(
-                    screenshotCount: state.screenshotCount,
-                    dirtyCount: state.dirtyCount
-                )
-
-                Spacer()
-
-                Text(state.status.capitalized)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(statusColor(state.status))
+                Spacer(minLength: 0)
+                RunMetrics(state: state)
+                    .layoutPriority(1)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.md)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
     }
 }
 
-private struct AgentBadgePill: View {
+private struct AgentMark: View {
     let agent: String
     let status: String
+    var compact = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            StatusDot(status: status)
-            Text(agent.uppercased())
-                .font(.system(size: 10, weight: .black, design: .monospaced))
-                .foregroundStyle(OpTheme.canvas)
+        let symbol = Image(systemName: statusIcon(status))
+            .foregroundStyle(statusSignal(status).tint)
+        ViewThatFits(in: .horizontal) {
+            if !compact {
+                HStack(spacing: OpSpace.xs) {
+                    symbol
+                    Text(agent).foregroundStyle(OpTheme.ink)
+                }
+            }
+            HStack(spacing: OpSpace.xxs) {
+                symbol
+                Text(agentShort(agent)).opTelemetry().foregroundStyle(OpTheme.ink)
+            }
+            symbol
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(statusColor(status), in: Capsule())
+        .font(compact ? OpFont.caption.weight(.semibold) : OpFont.label)
+        .dynamicTypeSize(...DynamicTypeSize.large)
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(agent), \(statusTitle(status))")
     }
 }
 
-private struct StatusDot: View {
-    let status: String
+private struct ElapsedTime: View {
+    let seconds: Int
+    var compactTint: Color?
 
     var body: some View {
-        Circle()
-            .fill(statusColor(status))
-            .frame(width: 7, height: 7)
+        HStack(spacing: OpSpace.xs) {
+            if compactTint == nil {
+                Image(systemName: "clock")
+                    .font(OpFont.caption)
+                    .foregroundStyle(OpTheme.muted)
+                    .accessibilityHidden(true)
+            }
+            Text(formatElapsed(seconds))
+                .font(compactTint == nil ? OpFont.label : OpFont.caption.weight(.semibold))
+                .opTabular()
+                .lineLimit(1)
+                .allowsTightening(true)
+                .minimumScaleFactor(0.7)
+                .accessibilityLabel("Elapsed time")
+                .accessibilityValue(formatElapsed(seconds))
+        }
+        .foregroundStyle(compactTint ?? OpTheme.ink)
+        .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }
 
-private struct MetricsBadges: View {
-    let screenshotCount: Int
-    let dirtyCount: Int
+private struct RunDetailLine: View {
+    let state: OperatorRunAttributes.ContentState
+    let prompt: String
+    var lines = 1
 
     var body: some View {
-        HStack(spacing: 8) {
-            Label("\(screenshotCount)", systemImage: "photo")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(screenshotCount > 0 ? OpTheme.sky : OpTheme.muted)
-            Label("\(dirtyCount)", systemImage: "doc.badge.ellipsis")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(dirtyCount > 0 ? OpTheme.amber : OpTheme.muted)
+        if !state.lastLine.isEmpty {
+            Text(state.lastLine)
+                .opTelemetry()
+                .foregroundStyle(OpTheme.inkSecondary)
+                .lineLimit(lines)
+        } else if !prompt.isEmpty {
+            Text(prompt)
+                .font(OpFont.caption)
+                .foregroundStyle(OpTheme.muted)
+                .lineLimit(1)
         }
+    }
+}
+
+private struct RunMetrics: View {
+    let state: OperatorRunAttributes.ContentState
+
+    var body: some View {
+        HStack(spacing: OpSpace.md) {
+            Label("\(state.screenshotCount)", systemImage: "photo")
+                .foregroundStyle(state.screenshotCount > 0 ? OpSignal.active.tint : OpTheme.muted)
+                .accessibilityLabel("Screenshots")
+                .accessibilityValue("\(state.screenshotCount)")
+            Label("\(state.dirtyCount)", systemImage: "doc.badge.ellipsis")
+                .foregroundStyle(state.dirtyCount > 0 ? OpSignal.pending.tint : OpTheme.muted)
+                .accessibilityLabel("Changed files")
+                .accessibilityValue("\(state.dirtyCount)")
+        }
+        .labelStyle(.titleAndIcon)
+        .font(OpFont.caption.weight(.semibold))
+        .opTabular()
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 }
 
 private struct ProgressBarStrip: View {
     let progress: Double
-    let status: String
+    let signal: OpSignal
 
     var body: some View {
-        GeometryReader { geo in
+        GeometryReader { geometry in
             let clamped = max(0.04, min(1.0, progress))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.12))
-                    .frame(height: 5)
-                Capsule()
-                    .fill(statusColor(status))
-                    .frame(width: geo.size.width * clamped, height: 5)
-            }
+            Capsule()
+                .fill(OpTheme.hairline)
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(signal.tint)
+                        .frame(width: geometry.size.width * clamped)
+                }
         }
-        .frame(height: 5)
+        .frame(height: OpSpace.xxs)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Run progress")
+        .accessibilityValue(progress.formatted(.percent.precision(.fractionLength(0))))
     }
+}
+
+private func statusTitle(_ status: String) -> String {
+    switch status.lowercased() {
+    case "ota_ready": return "OTA ready"
+    case "approval_required": return "Needs approval"
+    case "waiting_approval": return "Awaiting approval"
+    default: return status.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+}
+
+private func phaseTitle(_ state: OperatorRunAttributes.ContentState) -> String {
+    let phase = state.phase.replacingOccurrences(of: "_", with: " ")
+    return phase.isEmpty ? statusTitle(state.status) : phase
 }
 
 private func agentShort(_ agent: String) -> String {
@@ -209,22 +257,25 @@ private func agentShort(_ agent: String) -> String {
     }
 }
 
-private func statusColor(_ status: String) -> Color {
+private func statusSignal(_ status: String) -> OpSignal {
     switch status.lowercased() {
     case "completed", "installed", "ota_ready":
-        return OpTheme.mint
+        return .ready
     case "failed", "error", "denied":
-        return OpTheme.crimson
+        return .blocked
     case "approval_required", "waiting_approval", "stopped":
-        return OpTheme.amber
+        return .pending
     default:
-        return OpTheme.sky
+        return .active
     }
 }
 
 private func statusIcon(_ status: String) -> String {
     switch status.lowercased() {
-    case "completed", "installed": return "checkmark.bolt.fill"
+    case "completed", "installed":
+        // Keep the completion mark visible even on symbol sets without checkmark.bolt.fill.
+        if UIImage(systemName: "checkmark.bolt.fill") != nil { return "checkmark.bolt.fill" }
+        return UIImage(systemName: "bolt.badge.checkmark.fill") != nil ? "bolt.badge.checkmark.fill" : "checkmark.circle.fill"
     case "failed", "error": return "xmark.octagon.fill"
     case "approval_required", "waiting_approval": return "exclamationmark.shield.fill"
     default: return "bolt.fill"

@@ -1,6 +1,53 @@
 import SwiftUI
 import UIKit
 
+// Shared by the run sheets and their media tools.
+struct RunChoiceRail<Content: View>: View {
+    @Environment(\.pixelLength) private var pixel
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let rim = RoundedRectangle(cornerRadius: OpRadius.control, style: .continuous)
+        HStack(spacing: OpSpace.xxs, content: content)
+            .padding(OpSpace.xxs)
+            .background(OpTheme.recessed, in: rim)
+            .overlay(rim.strokeBorder(OpTheme.hairline, lineWidth: pixel).allowsHitTesting(false))
+    }
+}
+
+struct RunChoice: View {
+    let title: String
+    let selected: Bool
+    var tint: Color = OpTheme.ink
+    var singleLine = false
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            Text(title)
+                .font(OpFont.label).opTabular()
+                .foregroundStyle(selected ? tint : OpTheme.muted)
+                .padding(.horizontal, OpSpace.sm)
+                .padding(.vertical, OpSpace.xs)
+                .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                .fixedSize(horizontal: singleLine, vertical: false)
+                .frame(maxWidth: .infinity)
+                .background(selected ? OpTheme.surfaceHover : .clear,
+                            in: RoundedRectangle(cornerRadius: OpRadius.badge, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(OpPressStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+extension View {
+    func runSheetSurface() -> some View {
+        presentationBackground(OpTheme.canvas)
+            .presentationCornerRadius(OpRadius.sheet)
+    }
+}
+
 enum RunFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case active = "Active"
@@ -29,45 +76,60 @@ struct RunsView: View {
         }
     }
 
+    // Include intermediate turns when the run index already knows their root.
+    private var pendingByRoot: [String: Int] {
+        let pending = store.pendingApprovals.filter { $0.status == "pending" }
+        guard !pending.isEmpty else { return [:] }
+        var roots: [String: String] = [:]
+        for run in store.runs { roots[run.id] = run.root_run_id ?? run.id }
+        for thread in store.agentThreads { roots[thread.latest_run.id] = thread.root_id }
+        var counts: [String: Int] = [:]
+        for item in pending { counts[roots[item.run_id] ?? item.run_id, default: 0] += 1 }
+        return counts
+    }
+
+    private var filters: some View {
+        RunChoiceRail {
+            ForEach(RunFilter.allCases) { choice in
+                let count = store.activeRunsCount
+                let title = choice == .active && count > 0 ? "Active (\(count))" : choice.rawValue
+                RunChoice(title: title, selected: choice == filter, singleLine: true) {
+                    guard filter != choice else { return }
+                    filter = choice
+                    Haptics.selection()
+                }
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(RunFilter.allCases) { f in
-                            let on = filter == f
-                            Button {
-                                filter = f
-                                Haptics.tap()
-                            } label: {
-                                Text(f == .active && store.activeRunsCount > 0 ? "Active (\(store.activeRunsCount))" : f.rawValue)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(on ? OpTheme.canvas : OpTheme.muted)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 7)
-                                    .background(on ? OpTheme.mint : OpTheme.surface, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(on ? OpTheme.mint : OpTheme.hairline, lineWidth: 1))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                ViewThatFits(in: .horizontal) {
+                    filters
+                    ScrollView(.horizontal, showsIndicators: false) { filters }
                 }
+                .padding(.horizontal, OpSpace.lg)
+                .padding(.vertical, OpSpace.sm)
 
                 List {
                     if !filteredAgentThreads.isEmpty {
+                        let counts = pendingByRoot
                         Section {
                             ForEach(filteredAgentThreads) { thread in
                                 Button {
                                     activeDetailRun = thread.latest_run
                                 } label: {
-                                    AgentThreadRowView(thread: thread)
+                                    AgentThreadRowView(thread: thread, pending: counts[thread.root_id] ?? 0)
+                                        .opInsetRow(horizontal: 0)
                                 }
+                                .buttonStyle(OpPressStyle())
+                                .listRowInsets(EdgeInsets(top: 0, leading: OpSpace.lg, bottom: 0, trailing: OpSpace.lg))
                                 .listRowBackground(OpTheme.surface)
                                 .listRowSeparatorTint(OpTheme.hairline)
                             }
                         } header: {
-                            Text("Agent Chats").foregroundStyle(OpTheme.muted)
+                            OpSectionHeader("Agent chats").textCase(nil)
                         }
                     }
 
@@ -77,40 +139,32 @@ struct RunsView: View {
                                 Button {
                                     Task { await store.loadThread(id: t.id) }
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack {
-                                            Text(t.title)
-                                                .font(.system(size: 15, weight: .semibold))
-                                                .foregroundStyle(OpTheme.ink)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text("\(t.message_count)")
-                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    VStack(alignment: .leading, spacing: OpSpace.sm) {
+                                        HStack(alignment: .firstTextBaseline) {
+                                            Text(t.title).font(OpFont.label).foregroundStyle(OpTheme.ink).lineLimit(2)
+                                            Spacer(minLength: OpSpace.sm)
+                                            Text("\(t.message_count)").opTelemetry()
                                                 .foregroundStyle(OpTheme.muted)
+                                                .accessibilityLabel("\(t.message_count) messages")
                                         }
                                         if let preview = t.preview, !preview.isEmpty {
-                                            Text(preview)
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(OpTheme.muted)
-                                                .lineLimit(2)
+                                            Text(preview).font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary).lineLimit(2)
                                         }
-                                        HStack(spacing: 6) {
-                                            Text(t.playbook.replacingOccurrences(of: "_", with: " ").uppercased())
-                                                .font(.system(size: 9, weight: .black, design: .monospaced))
-                                                .foregroundStyle(OpTheme.mint)
-                                            Text("· \(t.model.replacingOccurrences(of: "tensorfold:", with: "").replacingOccurrences(of: "ollama:", with: ""))")
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(OpTheme.muted)
-                                                .lineLimit(1)
-                                        }
+                                        let model = t.model.replacingOccurrences(of: "tensorfold:", with: "")
+                                            .replacingOccurrences(of: "ollama:", with: "")
+                                        Text("\(t.playbook.replacingOccurrences(of: "_", with: " ")) · \(model)")
+                                            .opTelemetry().foregroundStyle(OpTheme.muted).lineLimit(2)
                                     }
-                                    .padding(.vertical, 4)
+                                    .opInsetRow(horizontal: 0)
+                                    .accessibilityElement(children: .combine)
                                 }
+                                .buttonStyle(OpPressStyle())
+                                .listRowInsets(EdgeInsets(top: 0, leading: OpSpace.lg, bottom: 0, trailing: OpSpace.lg))
                                 .listRowBackground(OpTheme.surface)
                                 .listRowSeparatorTint(OpTheme.hairline)
                             }
                         } header: {
-                            Text("Saved Brain Threads").foregroundStyle(OpTheme.muted)
+                            OpSectionHeader("Saved Brain threads").textCase(nil)
                         }
                     }
 
@@ -135,6 +189,7 @@ struct RunsView: View {
             .sheet(item: $activeDetailRun) { run in
                 RunDetailView(initialRun: run)
                     .environmentObject(store)
+                    .runSheetSurface()
             }
             .onChange(of: store.selectedRunID) { _, rid in
                 if let rid {
@@ -156,56 +211,54 @@ struct RunsView: View {
 private struct AgentThreadRowView: View {
     let thread: AgentThreadSummary
 
-    var statusColor: Color {
-        switch thread.status {
-        case "running", "queued": return OpTheme.amber
-        case "completed": return OpTheme.mint
-        case "stopped": return OpTheme.muted
-        default: return OpTheme.crimson
+    let pending: Int
+
+    @ViewBuilder private var status: some View {
+        if pending > 0 {
+            OpStatusPill(pending == 1 ? "1 approval" : "\(pending) approvals", signal: .pending,
+                         systemImage: "exclamationmark.shield.fill")
+                .accessibilityLabel(pending == 1 ? "1 pending approval" : "\(pending) pending approvals")
+        } else if thread.isActive {
+            OpStatusPill(thread.status == "queued" ? "Queued" : "Running", signal: .active,
+                         systemImage: "waveform", active: true)
+        } else if thread.status == "failed" {
+            OpStatusPill("Failed", signal: .blocked, systemImage: "exclamationmark.triangle")
+        } else {
+            Text(thread.status == "completed" ? "Completed" : thread.status)
+                .font(OpFont.caption).foregroundStyle(OpTheme.muted)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                Circle().fill(statusColor).frame(width: 8, height: 8)
-                Text(thread.agent.uppercased())
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                    .foregroundStyle(statusColor)
-                Text(thread.repo_name)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(OpTheme.ink)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(OpTheme.elevated, in: Capsule())
-                Text(thread.mode == "execute" ? "EXEC" : "PLAN")
-                    .font(.system(size: 9, weight: .black, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background((thread.mode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.18), in: Capsule())
-                    .foregroundStyle(thread.mode == "execute" ? OpTheme.amber : OpTheme.sky)
-                Spacer()
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: OpSpace.sm) {
+                Text(thread.title).font(OpFont.label).foregroundStyle(OpTheme.ink).lineLimit(2)
+                Spacer(minLength: 0)
                 Text(thread.turn_count == 1 ? "1 turn" : "\(thread.turn_count) turns")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
+                    .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted).layoutPriority(1)
             }
-            Text(thread.title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(OpTheme.ink)
-                .lineLimit(2)
+            HStack(spacing: OpSpace.sm) {
+                status
+                Text("\(thread.agent.uppercased()) · \(thread.mode == "execute" ? "EXEC" : "PLAN")")
+                    .opTelemetry().foregroundStyle(OpTheme.inkSecondary)
+                if pending > 0 {
+                    Text(thread.status.capitalized)
+                        .font(OpFont.caption)
+                        .foregroundStyle(thread.isActive ? OpTheme.sky : OpTheme.muted)
+                }
+            }
+            Text(thread.repo_name).opTelemetry().foregroundStyle(OpTheme.muted)
             if !thread.latest_run.summary.isEmpty {
                 Text(thread.latest_run.summary)
-                    .font(.system(size: 12))
-                    .foregroundStyle(OpTheme.muted)
-                    .lineLimit(2)
+                    .font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary).lineLimit(2)
             }
-            if !thread.latest_run.artifacts.isEmpty {
-                Label("\(thread.latest_run.artifacts.count) screenshot\(thread.latest_run.artifacts.count == 1 ? "" : "s")", systemImage: "photo.stack")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(OpTheme.mint)
+            let count = thread.latest_run.artifacts.count
+            if count > 0 {
+                Label(count == 1 ? "1 screenshot" : "\(count) screenshots", systemImage: "photo.stack")
+                    .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
             }
         }
-        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -213,6 +266,8 @@ struct RunDetailView: View {
     @EnvironmentObject private var store: OperatorStore
     @EnvironmentObject private var notifications: NotificationManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @StateObject private var speech = SpeechDictation()
     let initialRun: AgentRun
 
@@ -227,6 +282,13 @@ struct RunDetailView: View {
     @State private var showLogsSheet = false
     @State private var showCommitSheet = false
     @State private var showIOSInstallSheet = false
+    private enum RunCommand: String, Identifiable {
+        case review, worktree, handoff
+        var id: String { rawValue }
+    }
+
+    @State private var headerHeight: CGFloat?
+    @State private var command: RunCommand?
     @State private var showLivePreview = false
     @State private var liveGitState: RepoGitState?
     @State private var liveIOSState: IOSProjectState?
@@ -283,213 +345,20 @@ struct RunDetailView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Compact Agent/Turn + Action header strip (navbar already shows repo_name)
-                let showInstallPill = !latestRun.isActive && (liveIOSState?.is_ios == true || liveIOSState?.is_mobile == true || liveIOSState?.is_android == true)
-                let showCommitPill = !latestRun.isActive && (liveGitState?.is_git == true) && ((liveGitState?.changed_count ?? 0) > 0)
-                let iosReady = (liveIOSState?.device_connected == true) || (liveIOSState?.ota_capable == true) || (liveIOSState?.adb_connected == true)
-                let iosActive = liveIOSState?.latest_build?.isActive == true
-                HStack(spacing: 7) {
-                    Text(latestRun.agent.uppercased())
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(OpTheme.canvas)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(latestRun.isActive ? OpTheme.amber : OpTheme.mint, in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
-                    if !(showInstallPill && showCommitPill) {
-                        Text(latestRun.repo_name)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                            .lineLimit(1)
-                    }
-                    Text("· \(turns.count) \(turns.count == 1 ? "turn" : "turns")")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 4)
-                    if showInstallPill {
-                        Button {
-                            showIOSInstallSheet = true
-                            Haptics.tap()
-                        } label: {
-                            HStack(spacing: 4) {
-                                if iosActive {
-                                    ProgressView().controlSize(.mini).tint(OpTheme.canvas)
-                                } else {
-                                    Image(systemName: "iphone.and.arrow.forward")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                }
-                                Text(iosActive ? "Building" : "Install")
-                                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(iosReady || iosActive ? OpTheme.canvas : OpTheme.amber)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(
-                                iosReady || iosActive ? OpTheme.sky : OpTheme.amber.opacity(0.14),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(iosReady || iosActive ? Color.clear : OpTheme.amber.opacity(0.5), lineWidth: 1)
-                            )
-                            .fixedSize(horizontal: true, vertical: false)
+                GeometryReader { viewport in
+                    VStack(spacing: 0) {
+                        // Keep the header intrinsic until long approvals need their own scroll region.
+                        ScrollView {
+                            runHeader
+                                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
                         }
-                    }
-                    if showCommitPill, let gs = liveGitState {
-                        Button {
-                            showCommitSheet = true
-                            Haptics.tap()
-                        } label: {
-                            Label("Commit (\(gs.changed_count))", systemImage: "checkmark.seal.fill")
-                                .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                                .lineLimit(1)
-                                .foregroundStyle(OpTheme.canvas)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(OpTheme.mint, in: Capsule())
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    if latestRun.isActive {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini).tint(OpTheme.amber)
-                            Text("LIVE")
-                                .font(.system(size: 10, weight: .black, design: .monospaced))
-                                .foregroundStyle(OpTheme.amber)
-                        }
-                    } else if !showInstallPill && !showCommitPill && latestRun.session_id != nil {
-                        Label("Linked", systemImage: "link")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.mint)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(height: headerHeight.map { min($0, viewport.size.height * 0.64) })
+                        OpDivider()
+                        transcript
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(OpTheme.surface)
-
-                runActionsStrip
-
-                if !pendingApprovalsForRun.isEmpty {
-                    pendingApprovalsSection
-                }
-
-                if let lowProv = lowQuotaProviderForRun, !latestRun.isActive {
-                    lowQuotaHandoffBanner(for: lowProv)
-                }
-
-                if let prURLStr = lastCreatedPRURL, let prURL = URL(string: prURLStr) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.pull")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(OpTheme.mint)
-                        Text("PR created")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(OpTheme.ink)
-                        Spacer()
-                        Button {
-                            UIApplication.shared.open(prURL)
-                            Haptics.tap()
-                        } label: {
-                            Label("Open PR", systemImage: "arrow.up.right.square")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundStyle(OpTheme.canvas)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(OpTheme.mint, in: Capsule())
-                        }
-                        Button {
-                            lastCreatedPRURL = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(OpTheme.mint.opacity(0.1))
-                }
-
-                Divider().overlay(OpTheme.hairline)
-
-                // Full Multi-Turn Chat History (VStack prevents LazyVStack clipping when keyboard resizes viewport)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
-                                let isLast = idx == turns.count - 1
-                                TurnChatView(
-                                    turn: turn,
-                                    turnNumber: idx + 1,
-                                    isLatest: isLast,
-                                    canExecute: !latestRun.isActive,
-                                    liveText: isLast && turn.isActive ? latestLiveText : nil,
-                                    liveActivity: isLast && turn.isActive ? latestActivityLine : nil,
-                                    onCopy: { text in
-                                        UIPasteboard.general.string = text
-                                        store.showToast("Copied")
-                                    },
-                                    onSaveObsidian: { text in
-                                        Task {
-                                            await store.saveToObsidian(
-                                                title: "\(turn.agent)-\(turn.repo_name)-turn\(idx + 1)",
-                                                body: text
-                                            )
-                                        }
-                                    },
-                                    onExecutePlan: {
-                                        nextMode = "execute"
-                                        referencedTurnNumber = idx + 1
-                                        referencedRun = turn
-                                        followupText = isLast
-                                            ? "Implement the plan above cleanly in \(turn.repo_name), run checks, and summarize changes."
-                                            : "Implement the plan from Turn \(idx + 1) cleanly in \(turn.repo_name), run checks, and summarize changes."
-                                        Haptics.firm()
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            proxy.scrollTo(turn.id, anchor: .top)
-                                        }
-                                    },
-                                    onAnnotatedFollowup: { prompt, imageBase64, annotations in
-                                        try await sendAnnotatedFollowup(
-                                            prompt: prompt,
-                                            imageBase64: imageBase64,
-                                            annotations: annotations
-                                        )
-                                    }
-                                )
-                                .id(turn.id)
-                            }
-                            Color.clear.frame(height: 16).id("chat-end")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 14)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: turns.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            proxy.scrollTo("chat-end", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: latestEvents.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            proxy.scrollTo("chat-end", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: inputFocused) { _, focused in
-                        if focused, referencedRun == nil {
-                            Task {
-                                try? await Task.sleep(for: .milliseconds(120))
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    proxy.scrollTo("chat-end", anchor: .bottom)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Divider().overlay(OpTheme.hairline)
-
+                OpDivider()
                 composerFooter
             }
             .background(OpTheme.canvas)
@@ -507,17 +376,20 @@ struct RunDetailView: View {
                             HStack(spacing: 6) {
                                 GitHubMarkIcon()
                                     .fill(OpTheme.ink)
-                                    .frame(width: 16, height: 16)
+                                    .frame(width: OpSpace.lg, height: OpSpace.lg)
+                                    .accessibilityHidden(true)
                                 Text(latestRun.repo_name)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(OpFont.section)
                                     .foregroundStyle(OpTheme.ink)
                                     .lineLimit(1)
                             }
+                            .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                            .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Open \(latestRun.repo_name) on GitHub")
                     } else {
                         Text(latestRun.repo_name)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(OpFont.section)
                             .foregroundStyle(OpTheme.ink)
                             .lineLimit(1)
                     }
@@ -527,7 +399,7 @@ struct RunDetailView: View {
                         showLogsSheet = true
                     } label: {
                         Label("Logs", systemImage: "terminal")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(OpFont.label).frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                     }
                 }
             }
@@ -543,15 +415,18 @@ struct RunDetailView: View {
                         )
                     }
                 )
+                .runSheetSurface()
             }
             .sheet(isPresented: $showLogsSheet) {
                 RunLogsSheet(run: latestRun, events: latestEvents)
+                    .runSheetSurface()
             }
             .sheet(isPresented: $showIOSInstallSheet) {
                 IOSInstallSheet(run: latestRun, initialState: liveIOSState) { updatedState in
                     liveIOSState = updatedState
                 }
                 .environmentObject(store)
+                .runSheetSurface()
             }
             .sheet(isPresented: $showCommitSheet) {
                 CommitSheet(run: latestRun, gitState: liveGitState) { result in
@@ -582,25 +457,12 @@ struct RunDetailView: View {
                     }
                 }
                 .environmentObject(store)
+                .runSheetSurface()
             }
-            .confirmationDialog("Merge Worktree Branch", isPresented: $confirmMergeWorktree, titleVisibility: .visible) {
-                Button("Merge & Clean Up Worktree") {
-                    Task { await performWorktreeMerge(cleanup: true) }
-                }
-                Button("Merge Only (Keep Worktree)") {
-                    Task { await performWorktreeMerge(cleanup: false) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Merge \(latestRun.worktree_branch ?? "worktree branch") back into the base repository.")
-            }
-            .confirmationDialog("Discard Worktree", isPresented: $confirmDiscardWorktree, titleVisibility: .visible) {
-                Button("Discard Worktree", role: .destructive) {
-                    Task { await performWorktreeDiscard() }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Remove the isolated worktree for this run? Unmerged worktree changes will be deleted.")
+            .sheet(item: $command) { action in
+                commandSheet(action)
+                    .presentationDetents([.medium, .large])
+                    .runSheetSurface()
             }
             .task {
                 notifications.activeRunIdForSuppression = latestRun.id
@@ -620,198 +482,301 @@ struct RunDetailView: View {
         }
     }
 
-    // MARK: - R1/R2/R7 Subviews & Helpers
+    private var transcript: some View {
+        // Full Multi-Turn Chat History (VStack prevents LazyVStack clipping when keyboard resizes viewport)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.lg) {
+                    ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
+                        let isLast = idx == turns.count - 1
+                        if idx > 0 { OpDivider() }
+                        TurnChatView(
+                            turn: turn,
+                            turnNumber: idx + 1,
+                            isLatest: isLast,
+                            canExecute: !latestRun.isActive,
+                            liveText: isLast && turn.isActive ? latestLiveText : nil,
+                            liveActivity: isLast && turn.isActive ? latestActivityLine : nil,
+                            onCopy: { text in
+                                UIPasteboard.general.string = text
+                                store.showToast("Copied")
+                            },
+                            onSaveObsidian: { text in
+                                Task {
+                                    await store.saveToObsidian(
+                                        title: "\(turn.agent)-\(turn.repo_name)-turn\(idx + 1)",
+                                        body: text
+                                    )
+                                }
+                            },
+                            onExecutePlan: {
+                                nextMode = "execute"
+                                referencedTurnNumber = idx + 1
+                                referencedRun = turn
+                                followupText = isLast
+                                    ? "Implement the plan above cleanly in \(turn.repo_name), run checks, and summarize changes."
+                                    : "Implement the plan from Turn \(idx + 1) cleanly in \(turn.repo_name), run checks, and summarize changes."
+                                Haptics.firm()
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(turn.id, anchor: .top)
+                                }
+                            },
+                            onAnnotatedFollowup: { prompt, imageBase64, annotations in
+                                try await sendAnnotatedFollowup(
+                                    prompt: prompt,
+                                    imageBase64: imageBase64,
+                                    annotations: annotations
+                                )
+                            }
+                        )
+                        .id(turn.id)
+                    }
+                    Color.clear.frame(height: 16).id("chat-end")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(OpSpace.lg)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: turns.count) { _, _ in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    proxy.scrollTo("chat-end", anchor: .bottom)
+                }
+            }
+            .onChange(of: latestEvents.count) { _, _ in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                    proxy.scrollTo("chat-end", anchor: .bottom)
+                }
+            }
+            .onChange(of: inputFocused) { _, focused in
+                if focused, referencedRun == nil {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(120))
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            proxy.scrollTo("chat-end", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Run controls
+
+    private var showInstall: Bool {
+        !latestRun.isActive && (liveIOSState?.is_ios == true || liveIOSState?.is_mobile == true || liveIOSState?.is_android == true)
+    }
+
+    private var showCommit: Bool {
+        !latestRun.isActive && liveGitState?.is_git == true && (liveGitState?.changed_count ?? 0) > 0
+    }
+
+    private var runHeader: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: OpSpace.sm) {
+                Text(latestRun.agent.uppercased()).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                if latestRun.isActive {
+                    OpStatusPill(latestRun.mode == "execute" ? "Executing" : "Planning",
+                                 signal: .active, systemImage: "waveform", active: true)
+                } else if latestRun.status == "failed" {
+                    OpStatusPill("Failed", signal: .blocked, systemImage: "exclamationmark.triangle")
+                } else {
+                    Text(latestRun.status == "completed" ? "Completed" : latestRun.status)
+                        .font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary)
+                }
+                if !latestRun.isActive && !showInstall && !showCommit && latestRun.session_id != nil {
+                    Label("Linked", systemImage: "link").font(OpFont.caption).foregroundStyle(OpTheme.mint)
+                }
+                Spacer(minLength: 0)
+                Text(turns.count == 1 ? "1 turn" : "\(turns.count) turns")
+                    .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
+            }
+            .opInsetRow(vertical: OpSpace.sm)
+            .accessibilityElement(children: .combine)
+
+            if showInstall || showCommit {
+                if typeSize.isAccessibilitySize {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: OpSpace.sm) { deliveryActions }
+                        VStack(spacing: OpSpace.sm) { deliveryActions }
+                    }
+                    .padding(.horizontal, OpSpace.lg).padding(.bottom, OpSpace.sm)
+                } else {
+                    HStack(spacing: OpSpace.sm) { deliveryActions }
+                        .padding(.horizontal, OpSpace.lg).padding(.bottom, OpSpace.sm)
+                }
+            }
+            OpDivider(inset: OpSpace.lg)
+            runActionsStrip
+            if !pendingApprovalsForRun.isEmpty { pendingApprovalsSection }
+            if let pr = lastCreatedPRURL, let url = URL(string: pr) {
+                HStack(spacing: OpSpace.sm) {
+                    Label("PR created", systemImage: "arrow.triangle.pull")
+                        .font(OpFont.label).foregroundStyle(OpTheme.ink)
+                    Spacer(minLength: 0)
+                    Button("Open PR") {
+                        UIApplication.shared.open(url)
+                        Haptics.tap()
+                    }
+                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                    Button { lastCreatedPRURL = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(OpGhostButtonStyle())
+                        .accessibilityLabel("Dismiss PR link")
+                }
+                .padding(.horizontal, OpSpace.lg)
+                .background(OpTheme.mintSoft)
+            }
+        }
+        .background(OpTheme.rail)
+    }
+
+    @ViewBuilder private var deliveryActions: some View {
+        if showInstall {
+            let ready = liveIOSState?.device_connected == true || liveIOSState?.ota_capable == true || liveIOSState?.adb_connected == true
+            let building = liveIOSState?.latest_build?.isActive == true
+            Button {
+                showIOSInstallSheet = true
+                Haptics.tap()
+            } label: {
+                HStack(spacing: OpSpace.xs) {
+                    if building {
+                        ProgressView().controlSize(.small).tint(OpTheme.sky)
+                    } else {
+                        Image(systemName: "iphone.and.arrow.forward").accessibilityHidden(true)
+                    }
+                    Text(building ? "Building" : "Install").lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(OpHairlineButtonStyle(tint: ready || building ? OpTheme.sky : OpTheme.amber))
+        }
+        if showCommit, let git = liveGitState {
+            Button {
+                showCommitSheet = true
+                Haptics.tap()
+            } label: {
+                Text("Commit (\(git.changed_count))").opTabular().lineLimit(1)
+                    .allowsTightening(true)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(OpHairlineButtonStyle(tint: OpTheme.mint))
+        }
+    }
 
     private var runActionsStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: OpSpace.xs) {
                 Button {
                     showLivePreview = true
                     Haptics.tap()
                 } label: {
-                    Label("Live Preview", systemImage: "safari.fill")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(OpTheme.sky)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(OpTheme.sky.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(OpTheme.sky.opacity(0.35), lineWidth: 1))
+                    Label("Preview", systemImage: "safari")
                 }
-
                 if !latestRun.isActive && !otherReviewAgents.isEmpty {
-                    Menu {
-                        ForEach(otherReviewAgents, id: \.self) { agent in
-                            Button {
-                                Task { await triggerReview(with: agent) }
-                            } label: {
-                                Label("Review diff with \(agent.uppercased())", systemImage: "checkmark.shield")
-                            }
-                        }
+                    Button {
+                        command = .review
                     } label: {
-                        HStack(spacing: 4) {
-                            if isReviewBusy {
-                                ProgressView().controlSize(.mini).tint(OpTheme.mint)
-                            } else {
-                                Image(systemName: "magnifyingglass.circle.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                            }
-                            Text("Review diff")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .bold))
+                        if isReviewBusy {
+                            ProgressView().controlSize(.small).accessibilityLabel("Requesting review")
+                        } else {
+                            Label("Review", systemImage: "checkmark.shield")
                         }
-                        .foregroundStyle(OpTheme.mint)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(OpTheme.mint.opacity(0.12), in: Capsule())
-                        .overlay(Capsule().strokeBorder(OpTheme.mint.opacity(0.32), lineWidth: 1))
                     }
                     .disabled(isReviewBusy)
                 }
-
-                if latestRun.is_worktree == true {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(OpTheme.amber)
-                        Text("Worktree: \(latestRun.worktree_branch ?? "op/\(latestRun.id.prefix(6))")")
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.amber)
-                            .lineLimit(1)
-
-                        if !latestRun.isActive {
-                            Button("Merge") {
-                                confirmMergeWorktree = true
-                                Haptics.tap()
-                            }
-                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                            .foregroundStyle(OpTheme.canvas)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(OpTheme.mint, in: Capsule())
-                            .disabled(isWorktreeBusy)
-
-                            Button("Discard") {
-                                confirmDiscardWorktree = true
-                                Haptics.tap()
-                            }
-                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                            .foregroundStyle(OpTheme.crimson)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(OpTheme.crimson.opacity(0.16), in: Capsule())
-                            .disabled(isWorktreeBusy)
-                        }
+                if let provider = lowQuotaProviderForRun, !latestRun.isActive {
+                    Button {
+                        command = .handoff
+                    } label: {
+                        Label("Handoff · \(remaining(for: provider))% left", systemImage: "arrow.right.arrow.left")
+                            .opTabular()
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(OpTheme.amber.opacity(0.12), in: Capsule())
-                    .overlay(Capsule().strokeBorder(OpTheme.amber.opacity(0.32), lineWidth: 1))
+                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.amber))
+                }
+                if latestRun.is_worktree == true {
+                    Button {
+                        command = .worktree
+                    } label: {
+                        Label("Worktree", systemImage: "arrow.triangle.branch")
+                    }
+                    .disabled(isWorktreeBusy)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7)
+            .buttonStyle(OpGhostButtonStyle())
+            .padding(.horizontal, OpSpace.sm)
         }
-        .background(OpTheme.canvas)
     }
 
     private var pendingApprovalsSection: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: OpSpace.md) {
             ForEach(pendingApprovalsForRun) { approval in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .foregroundStyle(OpTheme.amber)
-                        Text(approval.risk_category.uppercased())
-                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                            .foregroundStyle(OpTheme.canvas)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(OpTheme.amber, in: Capsule())
-                        Text(approval.title)
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(OpTheme.ink)
-                            .lineLimit(1)
-                        Spacer()
+                OpPanel(stroke: OpSignal.pending.border) {
+                    VStack(alignment: .leading, spacing: OpSpace.sm) {
+                        OpStatusPill("Approval · \(approval.risk_category)", signal: .pending,
+                                     systemImage: "exclamationmark.shield")
+                        Text(approval.title).font(OpFont.section).foregroundStyle(OpTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
+                    .opInsetRow()
                     if !approval.command_preview.isEmpty {
-                        Text(approval.command_preview)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(OpTheme.amber)
-                            .lineLimit(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .background(OpTheme.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text(approval.command_preview).opTelemetry().foregroundStyle(OpTheme.inkSecondary)
+                            .textSelection(.enabled).opInsetRow().background { OpTheme.recessed }
                     }
-
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await store.decideApproval(approvalId: approval.id, decision: "allow") }
-                        } label: {
-                            Label("Allow", systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(OpTheme.canvas)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(OpTheme.mint, in: Capsule())
-                        }
-
-                        Button {
+                    HStack(spacing: OpSpace.md) {
+                        Button(role: .destructive) {
                             Task { await store.decideApproval(approvalId: approval.id, decision: "deny") }
                         } label: {
-                            Label("Deny", systemImage: "xmark.circle.fill")
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(OpTheme.crimson, in: Capsule())
+                            Text("Deny").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(OpHairlineButtonStyle())
+                        OpPrimaryButton("Allow", systemImage: "checkmark") {
+                            Task { await store.decideApproval(approvalId: approval.id, decision: "allow") }
                         }
                     }
+                    .opInsetRow()
                 }
-                .padding(12)
-                .opCard(radius: 14, stroke: OpTheme.amber.opacity(0.45))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 4)
             }
         }
-        .padding(.vertical, 4)
-        .background(OpTheme.surface.opacity(0.65))
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.bottom, OpSpace.md)
     }
 
-    private func lowQuotaHandoffBanner(for provider: ProviderUsage) -> some View {
-        let fallback = provider.recommended_fallback
-            ?? store.usage?.recommended_fallback
-            ?? otherReviewAgents.first
-            ?? "claude"
-        let pct = Int((provider.min_remaining_percent ?? provider.buckets.map(\.remaining_percent).min() ?? 0).rounded())
+    private func remaining(for provider: ProviderUsage) -> Int {
+        Int((provider.min_remaining_percent ?? provider.buckets.map(\.remaining_percent).min() ?? 0).rounded())
+    }
 
-        return HStack(spacing: 10) {
-            Image(systemName: "gauge.with.dots.needle.0percent")
-                .foregroundStyle(OpTheme.amber)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(provider.label) quota low (\(pct)% left)")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(OpTheme.ink)
-                Text("Transfer context & diff to \(fallback.uppercased())")
-                    .font(.system(size: 11))
-                    .foregroundStyle(OpTheme.muted)
+    @ViewBuilder private func commandSheet(_ action: RunCommand) -> some View {
+        switch action {
+        case .review:
+            ReviewSheet(run: latestRun, agents: otherReviewAgents, busy: isReviewBusy) { agent in
+                command = nil
+                Task { await triggerReview(with: agent) }
             }
-            Spacer()
-            Button {
-                Task { await triggerHandoff(to: fallback) }
-            } label: {
-                Text("Handoff → \(fallback.uppercased())")
-                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.canvas)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(OpTheme.amber, in: Capsule())
+        case .handoff:
+            if let provider = lowQuotaProviderForRun {
+                let fallback = provider.recommended_fallback
+                    ?? store.usage?.recommended_fallback
+                    ?? otherReviewAgents.first
+                    ?? "claude"
+                HandoffSheet(run: latestRun, provider: provider.label, percent: remaining(for: provider), target: fallback) {
+                    command = nil
+                    Task { await triggerHandoff(to: fallback) }
+                }
+            } else {
+                CommandSheet(title: "Handoff", run: latestRun) {
+                    Text("The low quota alert has cleared.").font(OpFont.body).foregroundStyle(OpTheme.inkSecondary)
+                }
+            }
+        case .worktree:
+            WorktreeSheet(run: latestRun, busy: isWorktreeBusy, confirmMerge: $confirmMergeWorktree,
+                          confirmDiscard: $confirmDiscardWorktree) { cleanup in
+                command = nil
+                Task { await performWorktreeMerge(cleanup: cleanup) }
+            } discard: {
+                command = nil
+                Task { await performWorktreeDiscard() }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(OpTheme.amber.opacity(0.12))
     }
 
     private func sendAnnotatedFollowup(
@@ -888,209 +853,214 @@ struct RunDetailView: View {
     }
 
     private var composerFooter: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: OpSpace.xs) {
             if latestRun.isActive {
-                HStack(spacing: 10) {
-                    if let act = latestActivityLine {
-                        Text(act)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
-                            .lineLimit(1)
+                HStack(spacing: OpSpace.sm) {
+                    if let activity = latestActivityLine {
+                        Text(activity).opTelemetry().foregroundStyle(OpTheme.muted).lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                     Button(role: .destructive) {
                         Task {
                             try? await store.client.stopAgentRun(id: latestRun.id)
                             store.showToast("Stop signal sent")
                         }
                     } label: {
-                        Label("Stop", systemImage: "stop.circle.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
+                        Label("Stop", systemImage: "stop.fill")
+                            .font(OpFont.label).foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, OpSpace.lg)
+                            .frame(minHeight: OpSpace.hit)
+                            .background(OpTheme.crimson, in: RoundedRectangle(cornerRadius: OpRadius.control))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(OpTheme.crimson)
+                    .buttonStyle(OpPressStyle())
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
             } else {
-                // 1-Tap PLAN <-> EXECUTE Mode Toggle right inside the follow-up bar
-                HStack(spacing: 8) {
-                    HStack(spacing: 2) {
-                        modeButton(id: "plan", label: "PLAN", icon: "eye", color: OpTheme.sky)
-                        modeButton(id: "execute", label: "EXEC", icon: "bolt.fill", color: OpTheme.amber)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: OpSpace.sm) {
+                        modeSelector
+                        effortMenu
+                        followupScope
+                        Spacer(minLength: 0)
+                        hideKeyboardButton
                     }
-                    .padding(2)
-                    .background(OpTheme.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
-
-                    let curEffort = EffortLevel(rawValue: nextEffort) ?? .medium
-                    Menu {
-                        Section("Turn Effort") {
-                            ForEach(EffortLevel.allCases) { item in
-                                Button {
-                                    nextEffort = item.rawValue
-                                    Haptics.tap()
-                                } label: {
-                                    HStack {
-                                        Text(item.label)
-                                        if nextEffort == item.rawValue { Image(systemName: "checkmark") }
-                                    }
-                                }
+                    VStack(alignment: .leading, spacing: OpSpace.xs) {
+                        HStack(spacing: OpSpace.sm) {
+                            ViewThatFits(in: .horizontal) {
+                                modeAndEffort
+                                ScrollView(.horizontal, showsIndicators: false) { modeAndEffort }
                             }
+                            Spacer(minLength: 0)
+                            hideKeyboardButton
                         }
-                        Section("Persist Effort") {
-                            Button {
-                                store.selectedEffort = nextEffort
-                                store.savePreferences()
-                                store.showToast("Default effort pinned: \(curEffort.shortLabel)")
-                            } label: {
-                                Label(
-                                    store.selectedEffort == nextEffort
-                                        ? "Operator Default: \(curEffort.shortLabel)"
-                                        : "Pin \(curEffort.shortLabel) as Operator Default",
-                                    systemImage: store.selectedEffort == nextEffort ? "checkmark.circle.fill" : "pin"
-                                )
-                            }
-                            if latestRun.agent == "codex" {
-                                Button {
-                                    Task { await saveCodexGlobalEffort(curEffort) }
-                                } label: {
-                                    Label(
-                                        codexGlobalEffort == curEffort.rawValue
-                                            ? "Codex Config: \(curEffort.shortLabel)"
-                                            : "Set ~/.codex Default: \(curEffort.shortLabel)",
-                                        systemImage: codexGlobalEffort == curEffort.rawValue ? "checkmark.shield.fill" : "externaldrive.badge.checkmark"
-                                    )
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(curEffort.shortLabel)
-                                .font(.system(size: 10, weight: .black, design: .monospaced))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .foregroundStyle(curEffort == .high || curEffort == .xhigh || curEffort == .persistent ? OpTheme.amber : OpTheme.ink)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(OpTheme.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
-                    }
-
-                    Text(nextMode == "execute" ? "Edits \(latestRun.repo_name)" : "Read-only")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(nextMode == "execute" ? OpTheme.amber : OpTheme.muted)
-                        .lineLimit(1)
-                    Spacer()
-                    if inputFocused {
-                        Button {
-                            inputFocused = false
-                        } label: {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.system(size: 14))
-                                .foregroundStyle(OpTheme.muted)
-                        }
+                        followupScope
                     }
                 }
-                .padding(.horizontal, 14)
 
                 if let turnNum = referencedTurnNumber, referencedRun != nil {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Full plan from Turn \(turnNum) attached")
-                            .font(.system(size: 11, weight: .semibold))
-                        Spacer()
+                    HStack(spacing: OpSpace.sm) {
+                        Label("Full plan from Turn \(turnNum) attached", systemImage: "bolt")
+                            .font(OpFont.caption).opTabular()
+                        Spacer(minLength: 0)
                         Button {
                             referencedTurnNumber = nil
                             referencedRun = nil
                             Haptics.tap()
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
+                            Image(systemName: "xmark")
                         }
+                        .buttonStyle(OpGhostButtonStyle(tint: OpTheme.amber))
+                        .accessibilityLabel("Remove plan reference")
                     }
                     .foregroundStyle(OpTheme.amber)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(OpTheme.amber.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder(OpTheme.amber.opacity(0.35), lineWidth: 1))
-                    .padding(.horizontal, 12)
+                    .padding(.leading, OpSpace.sm)
+                    .background(OpTheme.amberSoft)
                 }
-
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField(
-                        nextMode == "execute"
-                            ? "Tell \(latestRun.agent.uppercased()) what to build/edit…"
-                            : "Follow up with \(latestRun.agent.uppercased())…",
-                        text: $followupText,
-                        axis: .vertical
-                    )
-                    .lineLimit(1...4)
-                    .focused($inputFocused)
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(OpTheme.ink)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(OpTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(nextMode == "execute" ? OpTheme.amber.opacity(0.45) : OpTheme.hairline, lineWidth: 1)
-                    )
-
-                    Button {
-                        speech.toggle { text in
-                            followupText = text
-                        }
-                    } label: {
-                        Image(systemName: speech.isRecording ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(speech.isRecording ? OpTheme.crimson : OpTheme.ink)
-                            .frame(width: 36, height: 36)
-                            .background(speech.isRecording ? OpTheme.crimson.opacity(0.2) : OpTheme.surface, in: Circle())
-                            .overlay(Circle().strokeBorder(OpTheme.hairline, lineWidth: 1))
-                    }
-
-                    let canSend = !followupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDispatching
-                    Button {
-                        Task { await sendFollowup() }
-                    } label: {
-                        Image(systemName: nextMode == "execute" ? "bolt.fill" : "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(canSend ? OpTheme.canvas : OpTheme.muted)
-                            .frame(width: 36, height: 36)
-                            .background(
-                                canSend ? (nextMode == "execute" ? OpTheme.amber : OpTheme.mint) : OpTheme.elevated,
-                                in: Circle()
-                            )
-                    }
-                    .disabled(!canSend)
-                }
-                .padding(.horizontal, 12)
+                followupEntry
             }
         }
-        .padding(.vertical, 10)
-        .background(OpTheme.canvas)
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
     }
 
-    private func modeButton(id: String, label: String, icon: String, color: Color) -> some View {
-        let active = nextMode == id
-        return Button {
-            nextMode = id
-            Haptics.tap()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 9, weight: .bold))
-                Text(label).font(.system(size: 10, weight: .black, design: .monospaced))
-            }
-            .foregroundStyle(active ? OpTheme.canvas : OpTheme.muted)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(active ? color : Color.clear, in: Capsule())
+    private var modeSelector: some View {
+        RunChoiceRail {
+            modeButton(id: "plan", label: "PLAN", color: OpTheme.sky)
+            modeButton(id: "execute", label: "EXEC", color: OpTheme.amber)
         }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var modeAndEffort: some View {
+        HStack(spacing: OpSpace.sm) {
+            modeSelector
+            effortMenu
+        }
+    }
+
+    private var followupScope: some View {
+        Text(nextMode == "execute" ? "Edits \(latestRun.repo_name)" : "Read-only")
+            .font(OpFont.caption)
+            .foregroundStyle(nextMode == "execute" ? OpTheme.amber : OpTheme.muted)
+            .lineLimit(2)
+    }
+
+    @ViewBuilder private var hideKeyboardButton: some View {
+        if inputFocused {
+            Button { inputFocused = false } label: {
+                Image(systemName: "keyboard.chevron.compact.down")
+            }
+            .buttonStyle(OpGhostButtonStyle())
+            .accessibilityLabel("Hide keyboard")
+        }
+    }
+
+    private var followupEntry: some View {
+        HStack(alignment: .bottom, spacing: OpSpace.xs) {
+            TextField(
+                nextMode == "execute"
+                    ? "Tell \(latestRun.agent.uppercased()) what to build/edit…"
+                    : "Follow up with \(latestRun.agent.uppercased())…",
+                text: $followupText,
+                axis: .vertical
+            )
+            .lineLimit(1...4)
+            .focused($inputFocused)
+            .font(OpFont.body)
+            .foregroundStyle(OpTheme.ink)
+            .padding(.horizontal, OpSpace.md)
+            .padding(.vertical, OpSpace.sm)
+            .frame(minHeight: OpSpace.hit)
+            .background(OpTheme.recessed, in: RoundedRectangle(cornerRadius: OpRadius.control))
+
+            Button {
+                speech.toggle { text in followupText = text }
+            } label: {
+                Image(systemName: speech.isRecording ? "stop.fill" : "mic.fill")
+                    .opPulse(active: speech.isRecording)
+            }
+            .buttonStyle(OpGhostButtonStyle(tint: speech.isRecording ? OpTheme.crimson : OpTheme.ink))
+            .accessibilityLabel(speech.isRecording ? "Stop dictation" : "Dictate follow-up")
+
+            let canSend = !followupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isDispatching
+            Button {
+                Task { await sendFollowup() }
+            } label: {
+                Image(systemName: nextMode == "execute" ? "bolt.fill" : "arrow.up")
+                    .font(OpFont.section)
+                    .foregroundStyle(canSend ? OpTheme.canvas : OpTheme.inkSecondary)
+                    .frame(width: OpSpace.hit, height: OpSpace.hit)
+                    .background(canSend ? (nextMode == "execute" ? OpTheme.amber : OpTheme.mint) : OpTheme.surfaceHover,
+                                in: RoundedRectangle(cornerRadius: OpRadius.control))
+            }
+            .buttonStyle(OpPressStyle())
+            .accessibilityLabel(nextMode == "execute" ? "Send and execute" : "Send follow-up")
+            .disabled(!canSend)
+        }
+    }
+
+    private func modeButton(id: String, label: String, color: Color) -> some View {
+        RunChoice(title: label, selected: nextMode == id, tint: color) {
+            guard nextMode != id else { return }
+            nextMode = id
+            Haptics.selection()
+        }
+    }
+
+    private var effortMenu: some View {
+        let curEffort = EffortLevel(rawValue: nextEffort) ?? .medium
+        return Menu {
+            Section("Turn effort") {
+                ForEach(EffortLevel.allCases) { item in
+                    Button {
+                        guard nextEffort != item.rawValue else { return }
+                        nextEffort = item.rawValue
+                        Haptics.selection()
+                    } label: {
+                        HStack {
+                            Text(item.label)
+                            if nextEffort == item.rawValue { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .accessibilityAddTraits(nextEffort == item.rawValue ? .isSelected : [])
+                }
+            }
+            Section("Save effort") {
+                Button {
+                    store.selectedEffort = nextEffort
+                    store.savePreferences()
+                    store.showToast("Default effort pinned: \(curEffort.shortLabel)")
+                } label: {
+                    Label(
+                        store.selectedEffort == nextEffort
+                            ? "Operator default · \(curEffort.shortLabel)"
+                            : "Pin \(curEffort.shortLabel) as Operator default",
+                        systemImage: store.selectedEffort == nextEffort ? "checkmark.circle.fill" : "pin"
+                    )
+                }
+                if latestRun.agent == "codex" {
+                    Button {
+                        Task { await saveCodexGlobalEffort(curEffort) }
+                    } label: {
+                        Label(
+                            codexGlobalEffort == curEffort.rawValue
+                                ? "Codex config · \(curEffort.shortLabel)"
+                                : "Set ~/.codex default to \(curEffort.shortLabel)",
+                            systemImage: codexGlobalEffort == curEffort.rawValue ? "checkmark.shield.fill" : "externaldrive.badge.checkmark"
+                        )
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: OpSpace.xs) {
+                Text(curEffort.shortLabel).opTelemetry()
+                Image(systemName: "chevron.down").font(OpFont.caption)
+            }
+        }
+        .buttonStyle(OpHairlineButtonStyle(tint: curEffort == .high || curEffort == .xhigh || curEffort == .persistent ? OpTheme.amber : OpTheme.ink))
+        .accessibilityLabel("Turn effort")
+        .accessibilityValue(curEffort.label)
     }
 
     private func saveCodexGlobalEffort(_ level: EffortLevel) async {
@@ -1219,13 +1189,140 @@ struct RunDetailView: View {
                                     summary: finishedRun.summary
                                 )
                                 await store.refreshRunsAndThreads()
-                                Haptics.success()
                             }
                         }
                     }
                 }
             } catch {
                 // Keep visible state
+            }
+        }
+    }
+}
+
+private struct CommandSheet<Content: View>: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let run: AgentRun
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.md) {
+                    OpSectionHeader("Run")
+                    OpPanel {
+                        OpKeyValueRow("Repository", value: run.repo_name)
+                        OpDivider(inset: OpSpace.lg)
+                        OpKeyValueRow("Agent", value: run.agent.uppercased())
+                        if run.is_worktree == true {
+                            OpDivider(inset: OpSpace.lg)
+                            OpKeyValueRow("Branch", value: run.worktree_branch ?? "op/\(run.id.prefix(6))")
+                        }
+                    }
+                    content()
+                }
+                .padding(OpSpace.lg)
+            }
+            .background(OpTheme.canvas)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
+    }
+}
+
+private struct ReviewSheet: View {
+    let run: AgentRun
+    let agents: [String]
+    let busy: Bool
+    let review: (String) -> Void
+
+    var body: some View {
+        CommandSheet(title: "Review diff", run: run) {
+            OpSectionHeader("Choose a reviewer")
+            OpPanel {
+                ForEach(Array(agents.enumerated()), id: \.element) { idx, agent in
+                    if idx > 0 { OpDivider(inset: OpSpace.lg) }
+                    Button {
+                        review(agent)
+                    } label: {
+                        HStack {
+                            Text("Review with \(agent.uppercased())").font(OpFont.label)
+                            Spacer()
+                            Image(systemName: "arrow.right").accessibilityHidden(true)
+                        }
+                        .foregroundStyle(OpTheme.ink)
+                        .opInsetRow()
+                    }
+                    .buttonStyle(OpPressStyle())
+                    .disabled(busy || run.isActive)
+                }
+            }
+        }
+    }
+}
+
+private struct HandoffSheet: View {
+    let run: AgentRun
+    let provider: String
+    let percent: Int
+    let target: String
+    let handoff: () -> Void
+
+    var body: some View {
+        CommandSheet(title: "Transfer context and diff", run: run) {
+            OpSectionHeader("Low quota")
+            OpPanel {
+                OpKeyValueRow(provider, value: "\(percent)% left", signal: .pending)
+                OpDivider(inset: OpSpace.lg)
+                OpKeyValueRow("Next agent", value: target.uppercased())
+            }
+            OpPrimaryButton("Hand off to \(target.uppercased())", systemImage: "arrow.right", action: handoff)
+                .disabled(run.isActive)
+        }
+    }
+}
+
+private struct WorktreeSheet: View {
+    let run: AgentRun
+    let busy: Bool
+    @Binding var confirmMerge: Bool
+    @Binding var confirmDiscard: Bool
+    let merge: (Bool) -> Void
+    let discard: () -> Void
+
+    var body: some View {
+        CommandSheet(title: "Worktree", run: run) {
+            if !run.isActive {
+                OpPrimaryButton("Merge", systemImage: "arrow.triangle.merge") {
+                    confirmMerge = true
+                    Haptics.tap()
+                }
+                .disabled(busy)
+                .confirmationDialog("Merge worktree branch", isPresented: $confirmMerge, titleVisibility: .visible) {
+                    Button("Merge and clean up worktree") { merge(true) }
+                    Button("Merge only (keep worktree)") { merge(false) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Merge \(run.worktree_branch ?? "worktree branch") back into the base repository.")
+                }
+                Button(role: .destructive) {
+                    confirmDiscard = true
+                    Haptics.tap()
+                } label: {
+                    Text("Discard worktree").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(OpHairlineButtonStyle())
+                .disabled(busy)
+                .confirmationDialog("Discard worktree", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                    Button("Discard worktree", role: .destructive, action: discard)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Remove the isolated worktree for this run? Unmerged worktree changes will be deleted.")
+                }
             }
         }
     }
@@ -1251,127 +1348,79 @@ private struct TurnChatView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // User Turn Bubble
-            VStack(alignment: .trailing, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("TURN \(turnNumber)")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
+        VStack(alignment: .leading, spacing: OpSpace.md) {
+            VStack(alignment: .leading, spacing: OpSpace.sm) {
+                HStack(spacing: OpSpace.sm) {
+                    Text("Turn \(turnNumber)").font(OpFont.label).opTabular()
+                    Spacer(minLength: 0)
                     Text(turn.mode == "execute" ? "EXEC" : "PLAN")
-                        .font(.system(size: 9, weight: .black, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((turn.mode == "execute" ? OpTheme.amber : OpTheme.sky).opacity(0.18), in: Capsule())
-                        .foregroundStyle(turn.mode == "execute" ? OpTheme.amber : OpTheme.sky)
-                    if let eff = turn.effort, !eff.isEmpty {
-                        Text(EffortLevel(rawValue: eff)?.shortLabel ?? eff.uppercased())
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
+                        .opTelemetry().foregroundStyle(turn.mode == "execute" ? OpTheme.amber : OpTheme.sky)
+                    if let effort = turn.effort, !effort.isEmpty {
+                        Text(EffortLevel(rawValue: effort)?.shortLabel ?? effort.uppercased())
+                            .opTelemetry().foregroundStyle(OpTheme.muted)
                     }
                 }
-                Text(turn.prompt)
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(OpTheme.ink)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 9)
-                    .background(OpTheme.elevated, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 17, style: .continuous)
-                            .strokeBorder((turn.mode == "execute" ? OpTheme.amber : OpTheme.mint).opacity(0.28), lineWidth: 1)
-                    )
-                    .textSelection(.enabled)
+                .accessibilityElement(children: .combine)
+                Text(turn.prompt).font(OpFont.body).foregroundStyle(OpTheme.inkSecondary).textSelection(.enabled)
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.leading, 36)
+            .opInsetRow()
+            .background(OpTheme.rail)
 
-            // Assistant Turn Bubble
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text(turn.agent.uppercased())
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(turn.status == "failed" ? OpTheme.crimson : OpTheme.mint)
-                    if turn.isActive {
-                        Text("· working…")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(OpTheme.amber)
-                    } else if turn.status != "completed" {
-                        Text("· \(turn.status)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(turn.status == "failed" ? OpTheme.crimson : OpTheme.muted)
-                    }
-                }
-
-                if displayedOutput.isEmpty && turn.isActive {
-                    Text(liveActivity ?? "Thinking on your Mac…")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                } else if !displayedOutput.isEmpty {
-                    MarkdownBlockText(raw: displayedOutput)
-                        .textSelection(.enabled)
-                } else {
-                    Text("(no output)")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                }
-
-                if !turn.artifacts.isEmpty {
-                    ArtifactStripView(
-                        runID: turn.id,
-                        artifacts: turn.artifacts,
-                        onSendAnnotation: onAnnotatedFollowup
-                    )
-                    .padding(.top, 4)
-                }
-
-                if !turn.git_status.isEmpty {
-                    DisclosureGroup("Changed files") {
-                        Text(turn.git_status)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(OpTheme.amber)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                    .tint(OpTheme.amber)
-                }
-
-                if !turn.isActive && !displayedOutput.isEmpty {
-                    HStack(spacing: 8) {
-                        Button { onCopy(displayedOutput) } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(OpTheme.muted)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(OpTheme.elevated, in: Capsule())
-                        }
-                        Button { onSaveObsidian(displayedOutput) } label: {
-                            Label("Save Note", systemImage: "tray.and.arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(OpTheme.muted)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(OpTheme.elevated, in: Capsule())
-                        }
-                        if turn.mode == "plan" {
-                            Button(action: onExecutePlan) {
-                                Label(isLatest ? "Execute Plan" : "Execute Turn \(turnNumber)", systemImage: "bolt.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(canExecute ? OpTheme.canvas : OpTheme.muted)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(canExecute ? OpTheme.amber : OpTheme.elevated, in: Capsule())
-                            }
-                            .disabled(!canExecute)
-                        }
-                    }
-                    .padding(.top, 2)
+            HStack(spacing: OpSpace.sm) {
+                Text(turn.agent.uppercased()).font(OpFont.label)
+                if turn.isActive {
+                    Label("Working", systemImage: "waveform").font(OpFont.caption).foregroundStyle(OpTheme.sky)
+                } else if turn.status != "completed" {
+                    Text(turn.status).font(OpFont.caption)
+                        .foregroundStyle(turn.status == "failed" ? OpTheme.crimson : OpTheme.muted)
                 }
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .opCard(radius: 17)
+            .accessibilityElement(children: .combine)
+
+            if displayedOutput.isEmpty && turn.isActive {
+                Text(liveActivity ?? "Thinking on your Mac…").opTelemetry().foregroundStyle(OpTheme.muted)
+            } else if !displayedOutput.isEmpty {
+                MarkdownBlockText(raw: displayedOutput).textSelection(.enabled)
+            } else {
+                Text("No output").font(OpFont.caption).foregroundStyle(OpTheme.muted)
+            }
+
+            if !turn.artifacts.isEmpty {
+                ArtifactStripView(runID: turn.id, artifacts: turn.artifacts, onSendAnnotation: onAnnotatedFollowup)
+            }
+            if !turn.git_status.isEmpty {
+                DisclosureGroup {
+                    Text(turn.git_status).opTelemetry().foregroundStyle(OpTheme.inkSecondary)
+                        .textSelection(.enabled).opInsetRow().background { OpTheme.recessed }
+                } label: {
+                    Text("Changed files").font(OpFont.label).frame(minHeight: OpSpace.hit)
+                }
+                .tint(OpTheme.amber)
+            }
+            if !turn.isActive && !displayedOutput.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: OpSpace.xs) { turnActions }
+                    VStack(alignment: .leading, spacing: 0) { turnActions }
+                }
+            }
+        }
+        .foregroundStyle(OpTheme.ink)
+    }
+
+    @ViewBuilder private var turnActions: some View {
+        Button { onCopy(displayedOutput) } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+        }
+        .buttonStyle(OpGhostButtonStyle())
+        Button { onSaveObsidian(displayedOutput) } label: {
+            Label("Vault", systemImage: "tray.and.arrow.down")
+        }
+        .buttonStyle(OpGhostButtonStyle())
+        .accessibilityLabel("Save to Vault")
+        if turn.mode == "plan" {
+            Button(isLatest ? "Execute plan" : "Execute Turn \(turnNumber)", action: onExecutePlan)
+                .buttonStyle(OpGhostButtonStyle(tint: OpTheme.amber))
+                .disabled(!canExecute)
         }
     }
 }
@@ -1379,36 +1428,77 @@ private struct TurnChatView: View {
 private struct MarkdownBlockText: View {
     let raw: String
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                if line.hasPrefix("### ") {
-                    inlineText(String(line.dropFirst(4)), size: 15, weight: .bold, color: OpTheme.ink)
-                        .padding(.top, 4)
-                } else if line.hasPrefix("## ") {
-                    inlineText(String(line.dropFirst(3)), size: 16, weight: .bold, color: OpTheme.ink)
-                        .padding(.top, 5)
-                } else if line.hasPrefix("# ") {
-                    inlineText(String(line.dropFirst(2)), size: 17, weight: .bold, color: OpTheme.ink)
-                        .padding(.top, 6)
-                } else if line.isEmpty {
-                    Spacer().frame(height: 2)
+    private enum Block {
+        case prose(String)
+        case code(String, String)
+    }
+
+    // Group fenced lines before interpreting inline markdown, including a streaming partial block.
+    private var blocks: [Block] {
+        var result: [Block] = []
+        var fence: String?
+        var language = ""
+        var code: [String] = []
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let marker = fence {
+                if trimmed.hasPrefix(marker) && trimmed.allSatisfy({ $0 == marker.first }) {
+                    result.append(.code(language, code.joined(separator: "\n")))
+                    code.removeAll(keepingCapacity: true)
+                    fence = nil
                 } else {
-                    inlineText(line, size: 14.5, weight: .regular, color: OpTheme.ink)
+                    code.append(line)
+                }
+            } else if let first = trimmed.first, first == "~" || first == "`",
+                      trimmed.prefix(while: { $0 == first }).count >= 3 {
+                let marker = trimmed.prefix(while: { $0 == first })
+                fence = String(marker)
+                language = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+            } else {
+                result.append(.prose(line))
+            }
+        }
+        if fence != nil { result.append(.code(language, code.joined(separator: "\n"))) }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: OpSpace.xs) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .prose(let line):
+                    if line.hasPrefix("### ") {
+                        inlineText(String(line.dropFirst(4))).font(OpFont.label).padding(.top, OpSpace.xs)
+                    } else if line.hasPrefix("## ") {
+                        inlineText(String(line.dropFirst(3))).font(OpFont.section).padding(.top, OpSpace.sm)
+                    } else if line.hasPrefix("# ") {
+                        inlineText(String(line.dropFirst(2))).font(.title3.bold()).padding(.top, OpSpace.md)
+                    } else if line.isEmpty {
+                        Spacer().frame(height: OpSpace.xxs)
+                    } else {
+                        inlineText(line).font(OpFont.body)
+                    }
+                case let .code(language, code):
+                    VStack(alignment: .leading, spacing: OpSpace.xs) {
+                        if !language.isEmpty {
+                            Text(language).foregroundStyle(OpTheme.muted).padding(.horizontal, OpSpace.md)
+                        }
+                        ScrollView(.horizontal) {
+                            Text(verbatim: code).fixedSize().padding(.horizontal, OpSpace.md)
+                        }
+                    }
+                    .opTelemetry()
+                    .padding(.vertical, OpSpace.md)
+                    .background { OpTheme.recessed }
                 }
             }
         }
+        .foregroundStyle(OpTheme.ink)
     }
 
-    private var lines: [String] {
-        raw.components(separatedBy: .newlines)
-    }
-
-    private func inlineText(_ text: String, size: CGFloat, weight: Font.Weight, color: Color) -> Text {
+    private func inlineText(_ text: String) -> Text {
         let attr = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
         return Text(attr)
-            .font(.system(size: size, weight: weight))
-            .foregroundStyle(color)
     }
 }
 
@@ -1458,324 +1548,56 @@ private struct IOSInstallSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack {
-                        Text(run.repo_name)
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                        Spacer()
-                        Text(iosState?.project_file ?? (isAndroidProject ? "Android / RN Project" : "iOS Project"))
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(OpTheme.mint)
-                        .lineLimit(1)
-                    }
-
-                    if let schemes = iosState?.schemes, schemes.count > 1 {
-                        Picker("Scheme", selection: $selectedScheme) {
-                            ForEach(schemes, id: \.self) { s in
-                                Text(s).tag(s)
-                            }
-                        }
-                        .tint(OpTheme.mint)
-                    } else if !selectedScheme.isEmpty {
-                        HStack {
-                            Text("Scheme").foregroundStyle(OpTheme.muted)
-                            Spacer()
-                            Text(selectedScheme)
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(OpTheme.ink)
-                        }
-                    } else if iosState?.project_type == "xcodegen" {
-                        HStack {
-                            Text("Scheme").foregroundStyle(OpTheme.muted)
-                            Spacer()
-                            Text("Auto (after xcodegen)")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                    }
-
-                    if isAndroidProject {
-                        HStack {
-                            Text("Platform").foregroundStyle(OpTheme.muted)
-                            Spacer()
-                            Text(iosState?.mobile_platform == "rn" ? "React Native (Android APK)" : "Android (Gradle APK)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(OpTheme.mint)
-                        }
-                        Picker("Build", selection: $configuration) {
-                            Text("Debug").tag("Debug")
-                            Text("Release").tag("Release")
-                        }
-                        .pickerStyle(.segmented)
-                        if deviceConnected {
-                            Toggle("Launch after install", isOn: $launchAfterInstall)
-                                .tint(OpTheme.mint)
-                        }
-                    } else if deviceConnected {
-                        Picker("Build", selection: $configuration) {
-                            Text("Debug").tag("Debug")
-                            Text("Release").tag("Release")
-                        }
-                        .pickerStyle(.segmented)
-                        Toggle("Launch after install", isOn: $launchAfterInstall)
-                            .tint(OpTheme.mint)
-                    } else {
-                        HStack {
-                            Text("Build").foregroundStyle(OpTheme.muted)
-                            Spacer()
-                            Text("Release (Ad-Hoc OTA)")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                    }
-                } header: {
-                    Text(isAndroidProject ? "Android / RN Target" : "iOS Target")
-                }
-
-                Section {
-                    if deviceConnected {
-                        HStack(spacing: 10) {
-                            Image(systemName: "cable.connector")
-                                .foregroundStyle(OpTheme.mint)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(isAndroidProject ? "Direct ADB push ready" : "Direct push ready")
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(OpTheme.mint)
-                                Text(
-                                    isAndroidProject
-                                        ? "\(iosState?.adb_device ?? "Android device") reachable via ADB."
-                                        : "\(iosState?.device_name ?? "iPhone") reachable via USB/Wi-Fi (devicectl)."
-                                )
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-                    } else if isAndroidProject {
-                        HStack(spacing: 10) {
-                            Image(systemName: otaCapable ? "antenna.radiowaves.left.and.right" : "shippingbox.fill")
-                                .foregroundStyle(OpTheme.sky)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(otaCapable ? "Android APK + Tailscale OTA ready" : "Android APK build ready")
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(OpTheme.sky)
-                                Text(
-                                    otaCapable
-                                        ? "No ADB device attached. Hub will assemble the .apk, archive it in Build History, and serve an expiring tailnet OTA download link."
-                                        : "No ADB device attached right now. Hub can still assemble and archive the .apk in Build History for direct download or rollback."
-                                )
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-                    } else if otaCapable {
-                        HStack(spacing: 10) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .foregroundStyle(OpTheme.sky)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Tailscale OTA ready")
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(OpTheme.sky)
-                                Text("Phone isn't on USB/Wi-Fi. Hub will archive & sign an Ad-Hoc IPA served over expiring tailnet HTTPS.")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(OpTheme.amber)
-                                Text("No delivery route right now")
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(OpTheme.amber)
-                            }
-                            Text(
-                                hasDistCert
-                                    ? "iPhone isn't reachable over USB/Wi-Fi and Tailscale HTTPS URL is missing."
-                                    : "iPhone isn't on USB/Wi-Fi right now, and no Apple Distribution certificate was found in Keychain for cellular OTA. Add one once in Xcode → Settings → Accounts → Manage Certificates, or connect over USB/Wi-Fi."
-                            )
-                            .font(.system(size: 12))
-                            .foregroundStyle(OpTheme.muted)
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    Button {
-                        Task { await refreshState() }
-                    } label: {
-                        HStack {
-                            Label("Re-check device & certs", systemImage: "arrow.clockwise")
-                                .font(.system(size: 13, weight: .semibold))
-                            Spacer()
-                            if isRefreshing { ProgressView().controlSize(.mini).tint(OpTheme.mint) }
-                        }
-                    }
-                    .disabled(isRefreshing)
-                } header: {
-                    Text("Delivery Path")
-                }
-
-                if let build = activeBuild {
-                    Section {
-                        HStack(spacing: 9) {
-                            if build.isActive {
-                                ProgressView().controlSize(.small).tint(OpTheme.amber)
-                            } else if build.status == "installed" {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(OpTheme.mint)
-                            } else if build.status == "ota_ready" {
-                                Image(systemName: "arrow.down.app.fill").foregroundStyle(OpTheme.sky)
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.md) {
+                    OpSectionHeader(isAndroidProject ? "Android / RN target" : "iOS target")
+                    targetSettings
+                    OpSectionHeader("Delivery") {
+                        Button {
+                            Task { await refreshState() }
+                        } label: {
+                            if isRefreshing {
+                                ProgressView().controlSize(.small).accessibilityLabel("Checking device and certificates")
                             } else {
-                                Image(systemName: "xmark.octagon.fill").foregroundStyle(OpTheme.crimson)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(build.step)
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(
-                                        build.status == "installed" ? OpTheme.mint :
-                                            build.status == "ota_ready" ? OpTheme.sky :
-                                            build.status == "failed" || build.status == "expired" ? OpTheme.crimson : OpTheme.ink
-                                    )
-                                if !build.summary.isEmpty {
-                                    Text(build.summary)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(OpTheme.muted)
-                                }
+                                Label("Check again", systemImage: "arrow.clockwise")
                             }
                         }
-
-                        if build.status == "ota_ready",
-                           let raw = build.ota_install_url,
-                           let url = URL(string: raw) {
-                            Button {
-                                UIApplication.shared.open(url)
-                                Haptics.firm()
-                            } label: {
-                                Label(isAndroidProject ? "Download APK" : "Install on iPhone", systemImage: "arrow.down.circle.fill")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(OpTheme.sky)
-
-                            if let exp = build.ota_expires_at {
-                                let mins = max(0, Int((exp - Date().timeIntervalSince1970) / 60))
-                                Text("Signed link valid for ~\(mins)m · \(build.ota_downloads) download\(build.ota_downloads == 1 ? "" : "s")")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-
-                        if let err = build.error, !err.isEmpty, build.status == "failed" {
-                            Text(err)
-                                .font(.system(size: 12))
-                                .foregroundStyle(OpTheme.crimson)
-                                .textSelection(.enabled)
-                        }
-
-                        if !build.logs.isEmpty {
-                            DisclosureGroup("Build log (\(build.logs.count))") {
-                                ScrollView {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        ForEach(Array(build.logs.enumerated()), id: \.offset) { _, line in
-                                            Text(line)
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(line.localizedCaseInsensitiveContains("error:") || line.contains("FAILED") ? OpTheme.crimson : OpTheme.ink.opacity(0.85))
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .textSelection(.enabled)
-                                        }
-                                    }
-                                }
-                                .frame(maxHeight: 160)
-                            }
-                            .font(.system(size: 12, weight: .semibold))
-                            .tint(OpTheme.muted)
-                        }
-                    } header: {
-                        Text("Build Status · \(build.id.prefix(6))")
+                        .buttonStyle(OpGhostButtonStyle())
+                        .disabled(isRefreshing)
                     }
-                }
-
-                if !buildHistory.isEmpty {
-                    Section {
-                        ForEach(buildHistory.prefix(5)) { item in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text((item.platform ?? "ios").uppercased())
-                                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                            .foregroundStyle(OpTheme.canvas)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(item.platform == "android" ? OpTheme.mint : OpTheme.sky, in: Capsule())
-                                        Text(item.configuration)
-                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.ink)
-                                        Text("· \(item.status)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(item.status == "failed" ? OpTheme.crimson : OpTheme.muted)
-                                    }
-                                    Text(item.summary.isEmpty ? "\(item.app_name) (\(item.id.prefix(6)))" : item.summary)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(OpTheme.muted)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                Button {
-                                    Task { await reinstallBuild(item) }
-                                } label: {
-                                    if reinstallingBuildID == item.id {
-                                        ProgressView().controlSize(.mini).tint(OpTheme.mint)
-                                    } else {
-                                        Text("Reinstall")
-                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.canvas)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(OpTheme.mint, in: Capsule())
-                                    }
-                                }
-                                .disabled(reinstallingBuildID != nil || item.has_artifact == false)
-                            }
-                            .padding(.vertical, 3)
-                        }
-                    } header: {
-                        Text("Build History (Last 5)")
-                    }
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(OpTheme.crimson)
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(OpTheme.canvas)
-            .navigationTitle(isAndroidProject ? "Install Mobile Build" : "Install on iPhone")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Done") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
+                    delivery
+                    OpPrimaryButton(activeBuild?.status == "failed" ? "Retry" : "Build & send",
+                                    systemImage: "hammer", isLoading: isStarting || activeBuild?.isActive == true) {
                         Task { await startBuild() }
-                    } label: {
-                        if isStarting || activeBuild?.isActive == true {
-                            ProgressView().tint(OpTheme.sky)
-                        } else {
-                            Text(activeBuild?.status == "failed" ? "Retry" : "Build & Send")
-                                .font(.system(size: 14.5, weight: .bold))
-                                .foregroundStyle(canStartBuild ? OpTheme.sky : OpTheme.muted)
-                        }
                     }
                     .disabled(!canStartBuild)
+
+                    if let errorMessage {
+                        Text(errorMessage).font(OpFont.body).foregroundStyle(OpTheme.crimson)
+                    }
+                    if let build = activeBuild {
+                        OpSectionHeader("Build status") {
+                            Text(shortBuildID(build.id)).opTelemetry().lineLimit(1)
+                        }
+                        buildStatus(build)
+                    }
+                    if !buildHistory.isEmpty {
+                        OpSectionHeader("Build history") { Text("Last 5").opTabular() }
+                        OpPanel {
+                            ForEach(Array(buildHistory.prefix(5).enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { OpDivider(inset: OpSpace.lg) }
+                                historyRow(item)
+                            }
+                        }
+                    }
                 }
+                .padding(OpSpace.lg)
+            }
+            .background(OpTheme.canvas)
+            .navigationTitle(isAndroidProject ? "Install mobile build" : "Install on iPhone")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
             }
             .task {
                 await refreshState()
@@ -1787,6 +1609,181 @@ private struct IOSInstallSheet: View {
                 pollTask?.cancel()
             }
         }
+    }
+
+    private var targetSettings: some View {
+        OpPanel {
+            OpKeyValueRow("Repository", value: run.repo_name)
+            OpDivider(inset: OpSpace.lg)
+            OpKeyValueRow("Project", value: iosState?.project_file ?? (isAndroidProject ? "Android / RN project" : "iOS project"))
+            if let schemes = iosState?.schemes, schemes.count > 1 {
+                OpDivider(inset: OpSpace.lg)
+                HStack {
+                    Text("Scheme").font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                    Spacer()
+                    Picker("Scheme", selection: $selectedScheme) {
+                        ForEach(schemes, id: \.self) { scheme in Text(scheme).tag(scheme) }
+                    }
+                    .labelsHidden().pickerStyle(.menu)
+                    .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                }
+                .opInsetRow(vertical: 0)
+            } else if !selectedScheme.isEmpty || iosState?.project_type == "xcodegen" {
+                OpDivider(inset: OpSpace.lg)
+                OpKeyValueRow("Scheme", value: selectedScheme.isEmpty ? "Auto (after xcodegen)" : selectedScheme)
+            }
+            if isAndroidProject {
+                OpDivider(inset: OpSpace.lg)
+                OpKeyValueRow("Platform", value: iosState?.mobile_platform == "rn" ? "React Native (Android APK)" : "Android (Gradle APK)")
+            }
+            OpDivider(inset: OpSpace.lg)
+            if isAndroidProject || deviceConnected {
+                RunChoiceRail {
+                    ForEach(["Debug", "Release"], id: \.self) { value in
+                        RunChoice(title: value, selected: configuration == value) {
+                            guard value != configuration else { return }
+                            configuration = value
+                            Haptics.selection()
+                        }
+                    }
+                }
+                .accessibilityElement(children: .contain).accessibilityLabel("Build configuration")
+                .opInsetRow()
+                if deviceConnected {
+                    OpDivider(inset: OpSpace.lg)
+                    Toggle("Launch after install", isOn: $launchAfterInstall)
+                        .font(OpFont.label).tint(OpTheme.mint).opInsetRow()
+                }
+            } else {
+                OpKeyValueRow("Build", value: "Release (Ad Hoc OTA)")
+            }
+        }
+    }
+
+    private var delivery: some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            if deviceConnected {
+                OpStatusPill(isAndroidProject ? "Direct ADB push ready" : "Direct push ready",
+                             signal: .ready, systemImage: "cable.connector")
+                Text(isAndroidProject
+                     ? "\(iosState?.adb_device ?? "Android device") reachable via ADB."
+                     : "\(iosState?.device_name ?? "iPhone") reachable via USB/Wi-Fi (devicectl).")
+            } else if isAndroidProject {
+                OpStatusPill(otaCapable ? "Android APK + Tailscale OTA ready" : "Android APK build ready",
+                             signal: .ready, systemImage: "shippingbox")
+                Text(otaCapable
+                     ? "No ADB device attached. The hub will archive the APK in build history and issue an expiring tailnet download link."
+                     : "No ADB device attached. The hub can archive the APK in build history for direct download or rollback.")
+            } else if otaCapable {
+                OpStatusPill("Tailscale OTA ready", signal: .ready, systemImage: "antenna.radiowaves.left.and.right")
+                Text("The phone is offline over USB/Wi-Fi. The hub will sign an Ad Hoc IPA and issue an expiring tailnet HTTPS link.")
+            } else {
+                OpStatusPill("No delivery route", signal: .pending, systemImage: "exclamationmark.triangle")
+                Text(hasDistCert
+                     ? "iPhone is unreachable over USB/Wi-Fi and the Tailscale HTTPS URL is missing."
+                     : "Connect over USB/Wi-Fi or add an Apple Distribution certificate for cellular OTA in Xcode → Settings → Accounts → Manage Certificates.")
+            }
+        }
+        .font(OpFont.caption).foregroundStyle(OpTheme.muted)
+    }
+
+    private func buildStatus(_ build: IOSBuildStatus) -> some View {
+        OpPanel {
+            VStack(alignment: .leading, spacing: OpSpace.sm) {
+                HStack {
+                    buildPill(build)
+                    if build.isActive { ProgressView().controlSize(.small).tint(OpTheme.sky) }
+                }
+                Text(build.step).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                if !build.summary.isEmpty {
+                    Text(build.summary).font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                }
+                if build.status == "ota_ready", let raw = build.ota_install_url, let url = URL(string: raw) {
+                    OpPrimaryButton(isAndroidProject ? "Download APK" : "Install on iPhone", systemImage: "arrow.down.circle") {
+                        UIApplication.shared.open(url)
+                        Haptics.firm()
+                    }
+                    if let exp = build.ota_expires_at {
+                        let mins = max(0, Int((exp - Date().timeIntervalSince1970) / 60))
+                        Text("Signed link valid for ~\(mins)m · \(build.ota_downloads) download\(build.ota_downloads == 1 ? "" : "s")")
+                            .opTelemetry().foregroundStyle(OpTheme.muted)
+                    }
+                }
+                if let err = build.error, !err.isEmpty, build.status == "failed" {
+                    Text(err).opTelemetry().foregroundStyle(OpTheme.crimson).textSelection(.enabled)
+                }
+            }
+            .opInsetRow()
+            if !build.logs.isEmpty {
+                OpDivider(inset: OpSpace.lg)
+                DisclosureGroup {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: OpSpace.xs) {
+                            ForEach(Array(build.logs.enumerated()), id: \.offset) { _, line in
+                                let failed = line.localizedCaseInsensitiveContains("error:") || line.contains("FAILED")
+                                Text(verbatim: line).opTelemetry()
+                                    .foregroundStyle(failed ? OpTheme.crimson : OpTheme.inkSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(OpSpace.md)
+                    }
+                    .frame(maxHeight: 160)
+                    .background { OpTheme.recessed }
+                } label: {
+                    Text("Build log (\(build.logs.count))").font(OpFont.label).opTabular().frame(minHeight: OpSpace.hit)
+                }
+                .padding(.horizontal, OpSpace.lg)
+                .tint(OpTheme.inkSecondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func buildPill(_ build: IOSBuildStatus) -> some View {
+        if build.isActive {
+            OpStatusPill(build.status, signal: .active, systemImage: "hammer", active: true)
+        } else if build.status == "installed" || build.status == "ota_ready" {
+            OpStatusPill(build.status == "installed" ? "Installed" : "OTA ready", signal: .ready, systemImage: "checkmark")
+        } else if build.status == "failed" || build.status == "expired" {
+            OpStatusPill(build.status == "failed" ? "Failed" : "Expired", signal: .blocked, systemImage: "exclamationmark.triangle")
+        } else {
+            Text(build.status).font(OpFont.caption).foregroundStyle(OpTheme.muted)
+        }
+    }
+
+    private func historyRow(_ item: MobileBuildItem) -> some View {
+        let date = Date(timeIntervalSince1970: item.created_epoch)
+        let platform = switch item.platform ?? "ios" {
+        case "android": "Android"
+        case "ios": "iOS"
+        case let other: other
+        }
+        return VStack(alignment: .leading, spacing: OpSpace.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: OpSpace.sm) {
+                Text("\(platform) · \(item.configuration)").font(OpFont.label).opTabular()
+                Spacer(minLength: 0)
+                Text(date, format: .dateTime.month().day().hour().minute())
+                    .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
+            }
+            Text("\(shortBuildID(item.id)) · \(item.summary.isEmpty ? item.app_name : item.summary)")
+                .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.inkSecondary)
+            HStack {
+                buildPill(item)
+                Spacer(minLength: 0)
+                OpPrimaryButton("Reinstall", isLoading: reinstallingBuildID == item.id) {
+                    Task { await reinstallBuild(item) }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Reinstall build \(shortBuildID(item.id))")
+                .disabled(reinstallingBuildID != nil || item.has_artifact == false)
+            }
+        }
+        .opInsetRow()
+    }
+
+    private func shortBuildID(_ id: String) -> String {
+        id.count <= 12 ? id : String(id.prefix(8))
     }
 
     private func refreshState() async {
@@ -1881,10 +1878,8 @@ private struct IOSInstallSheet: View {
                         await MainActor.run {
                             if latest.status == "installed" {
                                 store.showToast(latest.summary.isEmpty ? "Installed on iPhone" : latest.summary)
-                                Haptics.success()
                             } else if latest.status == "ota_ready" {
                                 store.showToast("Signed IPA ready — tap Install on iPhone")
-                                Haptics.success()
                             } else if latest.status == "failed" {
                                 Haptics.error()
                             }
@@ -1900,6 +1895,7 @@ private struct IOSInstallSheet: View {
 }
 
 private struct CommitSheet: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: OperatorStore
     @Environment(\.dismiss) private var dismiss
 
@@ -1922,167 +1918,64 @@ private struct CommitSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack {
-                        Text(run.repo_name)
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                        Spacer()
-                        Text(branch.isEmpty ? (gitState?.branch ?? "main") : branch)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(OpTheme.mint)
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.md) {
+                    OpPanel {
+                        OpKeyValueRow("Repository", value: run.repo_name)
+                        OpDivider(inset: OpSpace.lg)
+                        OpKeyValueRow("Branch", value: branch.isEmpty ? (gitState?.branch ?? "main") : branch)
                     }
-
-                    TextField("feat: concise description", text: $message, axis: .vertical)
-                        .font(.system(size: 14, weight: .medium, design: .monospaced))
-                        .lineLimit(1...3)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-
-                    HStack {
-                        if isDrafting {
-                            ProgressView().controlSize(.mini).tint(OpTheme.mint)
-                            Text("Auto-drafting conventional commit…")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(OpTheme.muted)
-                        } else if let src = draftSource {
-                            Text("Drafted by \(src.replacingOccurrences(of: "tensorfold:", with: "").replacingOccurrences(of: "ollama:", with: ""))")
-                                .font(.system(size: 11))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                        Spacer()
-                        Button("Redraft") {
-                            Task { await loadDraft() }
-                        }
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
-                        .disabled(isDrafting || isCommitting)
+                    OpSectionHeader("Commit message") {
+                        Button("Redraft") { Task { await loadDraft() } }
+                            .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                            .disabled(isDrafting || isCommitting)
                     }
-                } header: {
-                    Text("Commit Message (Conventional)")
-                }
-
-                Section {
-                    Toggle("Push to origin after commit", isOn: $pushToOrigin)
-                        .tint(OpTheme.mint)
-
-                    Toggle("Create PR (gh pr create)", isOn: $createPR)
-                        .tint(OpTheme.sky)
-                        .onChange(of: createPR) { _, enabled in
-                            if enabled { pushToOrigin = true }
-                        }
-
-                    if createPR {
-                        TextField("PR title (optional — defaults to commit subject)", text: $prTitle)
-                            .font(.system(size: 13.5))
-                        TextField("Base branch (optional — e.g. main)", text: $baseBranch)
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                    }
-                }
-
-                if let fileDiffs = gitState?.file_diffs, !fileDiffs.isEmpty {
-                    Section {
-                        ForEach(fileDiffs) { diff in
-                            let isExpanded = expandedDiffPaths.contains(diff.path)
-                            VStack(alignment: .leading, spacing: 8) {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        if isExpanded {
-                                            expandedDiffPaths.remove(diff.path)
-                                        } else {
-                                            expandedDiffPaths.insert(diff.path)
-                                        }
-                                    }
-                                    Haptics.tap()
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Text(diff.status)
-                                            .font(.system(size: 10, weight: .black, design: .monospaced))
-                                            .foregroundStyle(diff.status == "D" ? OpTheme.crimson : (diff.status == "A" || diff.status == "??" ? OpTheme.mint : OpTheme.amber))
-                                            .frame(width: 20)
-                                        Text(diff.path)
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.ink)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text("+\(diff.additions)")
-                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.mint)
-                                        Text("-\(diff.deletions)")
-                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.crimson)
-                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(OpTheme.muted)
-                                    }
-                                }
-
-                                if isExpanded {
-                                    if diff.is_binary {
-                                        Text("Binary file changed")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(OpTheme.muted)
-                                    } else {
-                                        UnifiedDiffBlock(unifiedDiff: diff.unified_diff)
-                                    }
+                    OpPanel {
+                        TextField("feat: concise description", text: $message, axis: .vertical)
+                            .font(OpFont.body).lineLimit(1...3)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .opInsetRow()
+                            .accessibilityLabel("Conventional commit message")
+                        if isDrafting || draftSource != nil {
+                            OpDivider(inset: OpSpace.lg)
+                            HStack(spacing: OpSpace.sm) {
+                                if isDrafting {
+                                    ProgressView().controlSize(.small).tint(OpTheme.sky)
+                                    Text("Drafting conventional commit…")
+                                } else if let source = draftSource {
+                                    Text("Drafted by \(source.replacingOccurrences(of: "tensorfold:", with: "").replacingOccurrences(of: "ollama:", with: ""))")
                                 }
                             }
-                            .padding(.vertical, 3)
+                            .font(OpFont.caption).foregroundStyle(OpTheme.muted).opInsetRow()
                         }
-                    } header: {
-                        Text("Inline Diffs (\(fileDiffs.count))")
                     }
-                } else if !files.isEmpty {
-                    Section {
-                        ForEach(files.prefix(25), id: \.self) { f in
-                            Text(f)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(OpTheme.amber)
-                                .lineLimit(1)
-                        }
-                        if files.count > 25 {
-                            Text("+ \(files.count - 25) more files")
-                                .font(.system(size: 11))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                    } header: {
-                        Text("Files to Stage & Commit (\(files.count))")
+                    publishOptions
+                    if let errorMessage {
+                        Text(errorMessage).font(OpFont.body).foregroundStyle(OpTheme.crimson)
                     }
+                    changedFiles
                 }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(OpTheme.crimson)
-                    }
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(OpSpace.lg)
             }
-            .scrollContentBackground(.hidden)
-            .background(OpTheme.canvas)
-            .navigationTitle("Commit Changes")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    OpDivider()
+                    OpPrimaryButton(createPR ? "Commit, push & create PR" : pushToOrigin ? "Commit & push" : "Commit",
+                                    systemImage: "checkmark", isLoading: isCommitting) {
                         Task { await commit() }
-                    } label: {
-                        if isCommitting {
-                            ProgressView().tint(OpTheme.mint)
-                        } else {
-                            Text("Commit")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(OpTheme.mint)
-                        }
                     }
                     .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCommitting)
+                    .padding(.horizontal, OpSpace.lg).padding(.vertical, OpSpace.sm)
                 }
+                .background(OpTheme.rail)
+            }
+            .background(OpTheme.canvas)
+            .navigationTitle("Commit changes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("Cancel") { dismiss() } }
             }
             .task {
                 if let gs = gitState {
@@ -2093,6 +1986,105 @@ private struct CommitSheet: View {
                     }
                 }
                 await loadDraft()
+            }
+        }
+    }
+
+    private var publishOptions: some View {
+        OpPanel {
+            Toggle("Push to origin after commit", isOn: $pushToOrigin)
+                .tint(OpTheme.mint).opInsetRow()
+            OpDivider(inset: OpSpace.lg)
+            Toggle(isOn: $createPR) {
+                VStack(alignment: .leading, spacing: OpSpace.xs) {
+                    Text("Create PR")
+                    Text("gh pr create").opTelemetry().foregroundStyle(OpTheme.muted)
+                }
+            }
+            .tint(OpTheme.mint)
+            .onChange(of: createPR) { _, enabled in
+                if enabled { pushToOrigin = true }
+            }
+            .opInsetRow()
+
+            if createPR {
+                OpDivider(inset: OpSpace.lg)
+                TextField("PR title (defaults to commit subject)", text: $prTitle)
+                    .font(OpFont.body).opInsetRow()
+                OpDivider(inset: OpSpace.lg)
+                TextField("Base branch (optional, e.g. main)", text: $baseBranch)
+                    .opTelemetry().autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .opInsetRow()
+            }
+        }
+        .font(OpFont.label)
+    }
+
+    @ViewBuilder private var changedFiles: some View {
+        if let diffs = gitState?.file_diffs, !diffs.isEmpty {
+            OpSectionHeader("Inline diffs") { Text("\(diffs.count) files").opTabular() }
+            let plusWidth = diffs.map { String($0.additions).count }.max() ?? 1
+            let minusWidth = diffs.map { String($0.deletions).count }.max() ?? 1
+            OpPanel {
+                ForEach(Array(diffs.enumerated()), id: \.element.id) { idx, diff in
+                    if idx > 0 { OpDivider(inset: OpSpace.lg) }
+                    diffRow(diff, plusWidth: plusWidth, minusWidth: minusWidth)
+                }
+            }
+        } else if !files.isEmpty {
+            OpSectionHeader("Files to stage and commit") { Text("\(files.count)").opTabular() }
+            OpPanel {
+                ForEach(Array(files.prefix(25).enumerated()), id: \.offset) { index, file in
+                    if index > 0 { OpDivider(inset: OpSpace.lg) }
+                    Text(file).opTelemetry().foregroundStyle(OpTheme.inkSecondary).opInsetRow()
+                }
+                if files.count > 25 {
+                    OpDivider(inset: OpSpace.lg)
+                    Text("+ \(files.count - 25) more files").font(OpFont.caption).opTabular()
+                        .foregroundStyle(OpTheme.muted).opInsetRow()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func diffRow(_ diff: GitFileDiff, plusWidth: Int, minusWidth: Int) -> some View {
+        let expanded = expandedDiffPaths.contains(diff.path)
+        Button {
+            withAnimation(reduceMotion ? nil : OpMotion.transition) {
+                if expanded {
+                    expandedDiffPaths.remove(diff.path)
+                } else {
+                    expandedDiffPaths.insert(diff.path)
+                }
+            }
+            Haptics.tap()
+        } label: {
+            HStack(spacing: OpSpace.sm) {
+                Text(diff.status)
+                    .foregroundStyle(diff.status == "D" ? OpTheme.crimson : (diff.status == "A" || diff.status == "??" ? OpTheme.mint : OpTheme.amber))
+                Text(diff.path).foregroundStyle(OpTheme.ink).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                HStack(spacing: OpSpace.sm) {
+                    Text(String(repeating: " ", count: plusWidth - String(diff.additions).count) + "+\(diff.additions)")
+                        .foregroundStyle(OpTheme.mint)
+                    Text(String(repeating: " ", count: minusWidth - String(diff.deletions).count) + "-\(diff.deletions)")
+                        .foregroundStyle(OpTheme.crimson)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").foregroundStyle(OpTheme.muted)
+                }
+                .fixedSize()
+            }
+            .opTelemetry().opTabular().opInsetRow()
+        }
+        .buttonStyle(OpPressStyle())
+        .accessibilityLabel("\(diff.status) \(diff.path)")
+        .accessibilityValue("\(diff.additions) additions, \(diff.deletions) deletions, \(expanded ? "expanded" : "collapsed")")
+
+        if expanded {
+            if diff.is_binary {
+                Text("Binary file changed").opTelemetry().foregroundStyle(OpTheme.muted)
+                    .opInsetRow().background { OpTheme.recessed }
+            } else {
+                UnifiedDiffBlock(unifiedDiff: diff.unified_diff)
             }
         }
     }
@@ -2132,7 +2124,6 @@ private struct CommitSheet: View {
                 prBody: nil,
                 baseBranch: cleanBase.isEmpty ? nil : cleanBase
             )
-            Haptics.success()
             onCommitted(res)
             dismiss()
         } catch {
@@ -2153,19 +2144,26 @@ private struct UnifiedDiffBlock: View {
         ScrollView(.horizontal, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    Text(line.isEmpty ? " " : line)
-                        .font(.system(size: 10.5, design: .monospaced))
+                    // Unified diff content already carries its literal + / - prefixes.
+                    Text(verbatim: line.isEmpty ? " " : line)
+                        .opTelemetry()
                         .foregroundStyle(lineColor(line))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
+                        .padding(.horizontal, OpSpace.md)
+                        .padding(.vertical, OpSpace.xxs)
                         .background(lineBackground(line))
+                        .accessibilityLabel(spokenLine(line))
                 }
             }
-            .padding(.vertical, 6)
+            .padding(.vertical, OpSpace.sm)
         }
-        .background(OpTheme.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(OpTheme.hairline, lineWidth: 1))
+        .background { OpTheme.recessed }
+    }
+
+    private func spokenLine(_ line: String) -> String {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return "Added \(line.dropFirst())" }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return "Removed \(line.dropFirst())" }
+        return line
     }
 
     private func lineColor(_ line: String) -> Color {
@@ -2176,9 +2174,9 @@ private struct UnifiedDiffBlock: View {
     }
 
     private func lineBackground(_ line: String) -> Color {
-        if line.hasPrefix("+") && !line.hasPrefix("+++") { return OpTheme.mint.opacity(0.09) }
-        if line.hasPrefix("-") && !line.hasPrefix("---") { return OpTheme.crimson.opacity(0.09) }
-        if line.hasPrefix("@@") { return OpTheme.sky.opacity(0.08) }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return OpTheme.mintSoft }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return OpTheme.crimsonSoft }
+        if line.hasPrefix("@@") { return OpTheme.skySoft }
         return Color.clear
     }
 }
@@ -2226,32 +2224,78 @@ private struct RunLogsSheet: View {
     let run: AgentRun
     let events: [RunEvent]
 
+    @State private var kind: String?
+
+    private var visibleEvents: [RunEvent] {
+        guard let kind else { return events }
+        return events.filter { $0.kind == kind }
+    }
+
     var body: some View {
+        let lines = visibleEvents
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(events) { ev in
-                        Text(ev.text)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(ev.kind == "stderr" ? OpTheme.crimson : (ev.kind == "status" ? OpTheme.mint : OpTheme.ink.opacity(0.9)))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+            VStack(spacing: 0) {
+                HStack {
+                    Menu {
+                        Picker("Event type", selection: $kind) {
+                            Text("All events").tag(String?.none)
+                            ForEach(Set(events.map(\.kind)).sorted(), id: \.self) { item in
+                                Text(item).tag(Optional(item))
+                            }
+                        }
+                    } label: {
+                        Label(kind ?? "All events", systemImage: "line.3.horizontal.decrease")
                     }
-                    if events.isEmpty {
-                        Text("No events recorded for this turn.")
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
+                    .buttonStyle(OpGhostButtonStyle())
+                    .accessibilityValue(kind ?? "All events")
+                    Spacer(minLength: 0)
+                    Text("\(lines.count) / \(events.count)").opTelemetry().foregroundStyle(OpTheme.muted)
+                        .accessibilityLabel("\(lines.count) of \(events.count) events")
+                    Button {
+                        UIPasteboard.general.string = lines.map(\.text).joined(separator: "\n")
+                        Haptics.tap()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
                     }
+                    .buttonStyle(OpGhostButtonStyle())
+                    .accessibilityLabel("Copy visible logs")
+                    .disabled(lines.isEmpty)
                 }
-                .padding(14)
+                .padding(.horizontal, OpSpace.sm)
+                .background(OpTheme.rail)
+                OpDivider()
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: OpSpace.md) {
+                        ForEach(lines) { event in
+                            VStack(alignment: .leading, spacing: OpSpace.xs) {
+                                HStack {
+                                    Text(event.kind)
+                                    Spacer(minLength: 0)
+                                    Text(event.created_at).opTabular()
+                                }
+                                .foregroundStyle(OpTheme.muted)
+                                Text(verbatim: event.text)
+                                    .foregroundStyle(event.kind == "stderr" ? OpTheme.crimson : (event.kind == "status" ? OpTheme.mint : OpTheme.ink))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .opTelemetry()
+                            .accessibilityElement(children: .combine)
+                        }
+                        if lines.isEmpty {
+                            Text(events.isEmpty ? "No events recorded for this turn." : "No matching events.")
+                                .font(OpFont.body).foregroundStyle(OpTheme.muted)
+                        }
+                    }
+                    .padding(OpSpace.lg)
+                }
+                .background { OpTheme.recessed }
             }
-            .background(OpTheme.canvas)
+            .background(OpTheme.canvasDeep)
             .navigationTitle("Logs · \(run.id.prefix(6))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
         }
     }
@@ -2284,13 +2328,11 @@ private struct ArtifactStripView: View {
     @State private var selectedIndex: LightboxSelection?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("\(artifacts.count) screenshot\(artifacts.count == 1 ? "" : "s") · tap to zoom", systemImage: "photo.stack.fill")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(OpTheme.mint)
-
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            Label("\(artifacts.count) screenshot\(artifacts.count == 1 ? "" : "s") · Tap to zoom", systemImage: "photo.stack")
+                .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                HStack(spacing: OpSpace.sm) {
                     ForEach(artifacts) { art in
                         Button {
                             selectedIndex = LightboxSelection(id: art.index)
@@ -2298,6 +2340,9 @@ private struct ArtifactStripView: View {
                         } label: {
                             ArtifactThumbnailView(runID: runID, artifact: art)
                         }
+                        .buttonStyle(OpPressStyle())
+                        .accessibilityLabel("Open screenshot \(art.name)")
+                        .accessibilityValue(art.has_before == true ? "Comparison available" : "")
                     }
                 }
             }
@@ -2309,6 +2354,7 @@ private struct ArtifactStripView: View {
                 initialIndex: sel.id,
                 onSendAnnotation: onSendAnnotation
             )
+            .runSheetSurface()
         }
     }
 }
@@ -2322,69 +2368,35 @@ private struct ArtifactThumbnailView: View {
     private var cacheKey: String { "\(runID):\(artifact.index)" }
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
+        ZStack {
+            OpTheme.canvasDeep
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 210, height: 140)
-                    .clipped()
+                Image(uiImage: image).resizable().scaledToFill().frame(width: 210, height: 140).clipped()
             } else if failed {
-                VStack(spacing: 4) {
-                    Image(systemName: "photo")
-                        .foregroundStyle(OpTheme.muted)
-                    Text(artifact.name)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                        .lineLimit(1)
-                }
-                .frame(width: 210, height: 140)
-                .background(OpTheme.elevated)
+                Image(systemName: "photo.badge.exclamationmark").foregroundStyle(OpTheme.muted)
             } else {
-                ProgressView()
-                    .tint(OpTheme.mint)
-                    .frame(width: 210, height: 140)
-                    .background(OpTheme.elevated)
+                ProgressView().tint(OpTheme.mint)
             }
-
-            VStack {
+            VStack(alignment: .leading) {
                 if artifact.has_before == true {
-                    HStack {
-                        Text("BEFORE / AFTER")
-                            .font(.system(size: 9, weight: .black, design: .monospaced))
-                            .foregroundStyle(OpTheme.canvas)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(OpTheme.sky.opacity(0.92), in: Capsule())
-                        Spacer()
-                    }
-                    .padding(7)
+                    Text("Before / After")
+                        .font(OpFont.caption).padding(OpSpace.xs)
+                        .background(OpTheme.canvasDeep.opacity(0.82), in: RoundedRectangle(cornerRadius: OpRadius.badge))
+                        .padding(OpSpace.sm)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 HStack {
-                    Text(artifact.name)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.68), in: Capsule())
-                    Spacer()
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(5)
-                        .background(.black.opacity(0.68), in: Circle())
+                    Text(artifact.name).opTelemetry().lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(OpFont.caption)
                 }
-                .padding(7)
+                .padding(OpSpace.sm)
+                .background(OpTheme.canvasDeep.opacity(0.82))
             }
+            .foregroundStyle(OpTheme.ink)
         }
         .frame(width: 210, height: 140)
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(OpTheme.mint.opacity(0.28), lineWidth: 1)
-        )
+        .clipShape(RoundedRectangle(cornerRadius: OpRadius.control, style: .continuous))
         .task(id: cacheKey) {
             if let cached = ArtifactImageCache.shared.image(for: cacheKey) {
                 image = cached
@@ -2433,8 +2445,9 @@ private struct ArtifactLightboxView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
+        VStack(spacing: 0) {
+            mediaControls
+            OpDivider(color: OpTheme.hairlineStrong)
 
             if showBeforeAfter, activeArtifact?.has_before == true {
                 BeforeAfterCompareView(
@@ -2443,7 +2456,6 @@ private struct ArtifactLightboxView: View {
                     afterImage: images[currentIndex],
                     client: HubClient.shared
                 )
-                .padding(.top, 64)
             } else {
                 TabView(selection: $currentIndex) {
                     ForEach(artifacts) { art in
@@ -2465,84 +2477,9 @@ private struct ArtifactLightboxView: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: artifacts.count > 1 ? .automatic : .never))
                 .scrollDisabled(zoomedPage == currentIndex)
-                .ignoresSafeArea()
             }
-
-            // Minimalist top HUD bar
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(activeArtifact?.name ?? "Screenshot")
-                        .font(.system(size: 13, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if showBeforeAfter {
-                        Text("Drag slider to compare Before / After")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.7))
-                    } else if artifacts.count > 1 {
-                        let pos = (artifacts.firstIndex(where: { $0.index == currentIndex }) ?? 0) + 1
-                        Text("\(pos) of \(artifacts.count) · pinch or double-tap to zoom")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.65))
-                    } else {
-                        Text("Pinch or double-tap to zoom · drag to pan")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-                Spacer()
-                if activeArtifact?.has_before == true {
-                    Button {
-                        showBeforeAfter.toggle()
-                        Haptics.tap()
-                    } label: {
-                        Label(showBeforeAfter ? "Zoom" : "Before / After", systemImage: "slider.horizontal.below.rectangle")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(showBeforeAfter ? OpTheme.canvas : .white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(showBeforeAfter ? OpTheme.sky : .white.opacity(0.18), in: Capsule())
-                    }
-                }
-                if images[currentIndex] != nil, onSendAnnotation != nil {
-                    Button {
-                        showAnnotate = true
-                        Haptics.tap()
-                    } label: {
-                        Label("Annotate", systemImage: "pencil.tip.crop.circle")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(OpTheme.canvas)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(OpTheme.mint, in: Capsule())
-                    }
-                }
-                if let img = images[currentIndex] {
-                    ShareLink(item: Image(uiImage: img), preview: SharePreview(activeArtifact?.name ?? "Screenshot", image: Image(uiImage: img))) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.16), in: Circle())
-                    }
-                }
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.white.opacity(0.16), in: Circle())
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
-            .background(
-                LinearGradient(colors: [.black.opacity(0.82), .black.opacity(0)], startPoint: .top, endPoint: .bottom)
-            )
         }
+        .background(OpTheme.canvasDeep.ignoresSafeArea())
         .onChange(of: currentIndex) { _, _ in
             if activeArtifact?.has_before != true {
                 showBeforeAfter = false
@@ -2550,12 +2487,62 @@ private struct ArtifactLightboxView: View {
         }
         .fullScreenCover(isPresented: $showAnnotate) {
             if let img = images[currentIndex] {
-                AnnotationCanvasView(baseImage: img, title: "Circle & Send Back") { prompt, b64, pins in
+                AnnotationCanvasView(baseImage: img, title: "Circle & send back") { prompt, b64, pins in
                     try await onSendAnnotation?(prompt, b64, pins)
                     dismiss()
                 }
+                .runSheetSurface()
             }
         }
+    }
+
+    private var mediaControls: some View {
+        HStack(spacing: OpSpace.xs) {
+            VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                Text(activeArtifact?.name ?? "Screenshot").opTelemetry().foregroundStyle(OpTheme.ink).lineLimit(1)
+                if showBeforeAfter {
+                    Text("Drag to compare")
+                } else if artifacts.count > 1 {
+                    let position = (artifacts.firstIndex(where: { $0.index == currentIndex }) ?? 0) + 1
+                    Text("\(position) of \(artifacts.count) · Pinch or double-tap to zoom").opTabular()
+                } else {
+                    Text("Pinch or double-tap to zoom · Drag to pan")
+                }
+            }
+            .font(OpFont.caption).foregroundStyle(OpTheme.muted)
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 0)
+            if activeArtifact?.has_before == true {
+                Button {
+                    showBeforeAfter.toggle()
+                    Haptics.selection()
+                } label: {
+                    Image(systemName: showBeforeAfter ? "plus.magnifyingglass" : "rectangle.split.2x1")
+                }
+                .accessibilityLabel(showBeforeAfter ? "Return to zoom" : "Compare before and after")
+            }
+            if images[currentIndex] != nil, onSendAnnotation != nil {
+                Button {
+                    showAnnotate = true
+                    Haptics.tap()
+                } label: {
+                    Image(systemName: "pencil.tip.crop.circle")
+                }
+                .accessibilityLabel("Annotate screenshot")
+            }
+            if let img = images[currentIndex] {
+                ShareLink(item: Image(uiImage: img), preview: SharePreview(activeArtifact?.name ?? "Screenshot", image: Image(uiImage: img))) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Share screenshot")
+            }
+            Button { dismiss() } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("Close screenshot")
+        }
+        .buttonStyle(OpHairlineButtonStyle())
+        .padding(.horizontal, OpSpace.md)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
     }
 }
 
@@ -2574,10 +2561,9 @@ private struct ZoomableArtifactPage: View {
         ZStack {
             if let img = loadedImage {
                 ZoomableScrollImage(image: img, onZoomChanged: onZoomChanged)
-                    .ignoresSafeArea()
             } else if failed {
                 Text("Failed to load \(artifact.name)")
-                    .font(.system(size: 13, design: .monospaced))
+                    .opTelemetry()
                     .foregroundStyle(OpTheme.crimson)
             } else {
                 ProgressView().tint(OpTheme.mint)
@@ -2619,7 +2605,7 @@ private struct ZoomableScrollImage: UIViewRepresentable {
         scroll.bouncesZoom = true
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
-        scroll.backgroundColor = .black
+        scroll.backgroundColor = UIColor(OpTheme.canvasDeep)
 
         let iv = UIImageView(image: image)
         iv.contentMode = .scaleAspectFit
@@ -2664,14 +2650,14 @@ private struct ZoomableScrollImage: UIViewRepresentable {
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
             guard let scroll = gesture.view as? UIScrollView, let iv = imageView else { return }
             if scroll.zoomScale > 1.15 {
-                scroll.setZoomScale(1.0, animated: true)
+                scroll.setZoomScale(1.0, animated: !UIAccessibility.isReduceMotionEnabled)
             } else {
                 let point = gesture.location(in: iv)
                 let targetScale: CGFloat = 2.8
                 let w = scroll.bounds.width / targetScale
                 let h = scroll.bounds.height / targetScale
                 let rect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
-                scroll.zoom(to: rect, animated: true)
+                scroll.zoom(to: rect, animated: !UIAccessibility.isReduceMotionEnabled)
             }
         }
     }

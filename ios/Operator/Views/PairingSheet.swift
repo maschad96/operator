@@ -11,95 +11,111 @@ struct PairingSheet: View {
     @State private var isSuccess = false
     @State private var showQRScanner = false
 
+    private var canTest: Bool {
+        !hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !testing
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Button {
-                        showQRScanner = true
-                        Haptics.tap()
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(OpTheme.canvas)
-                                .frame(width: 34, height: 34)
-                                .background(OpTheme.mint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Scan Pairing QR")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundStyle(OpTheme.ink)
-                                Text("Run `operator up` on your Mac and point your camera")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .disabled(testing)
-                } header: {
-                    Text("5-Second Setup")
-                }
-
-                Section {
-                    TextField("https://your-mac.your-tailnet.ts.net:8787", text: $hubURL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .font(.system(size: 13, design: .monospaced))
-
-                    SecureField("Bearer token", text: $token)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .font(.system(size: 13, design: .monospaced))
-                } header: {
-                    Text("Private Tailscale Hub")
-                } footer: {
-                    Text("Stored in iOS Keychain. Only reachable inside your private Tailscale network.")
-                }
-
-                Section {
-                    Button {
-                        Task { await testAndSave() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if testing {
-                                ProgressView().tint(OpTheme.mint)
-                            } else {
-                                Text("Test & Save Connection")
-                                    .font(.system(size: 15, weight: .bold))
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    Button {
-                        store.openTailscaleApp()
-                    } label: {
-                        Label("Open Tailscale App", systemImage: "lock.shield")
-                    }
-                }
-
-                if let statusText {
+            ScrollViewReader { proxy in
+                Form {
                     Section {
-                        Label(statusText, systemImage: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(isSuccess ? OpTheme.mint : OpTheme.crimson)
-                            .font(.system(size: 13, weight: .semibold))
+                        Button {
+                            showQRScanner = true
+                            Haptics.tap()
+                        } label: {
+                            HStack(spacing: OpSpace.md) {
+                                OpIconBadge("qrcode.viewfinder", signal: .ready)
+                                VStack(alignment: .leading, spacing: OpSpace.xs) {
+                                    Text("Scan Pairing QR")
+                                        .font(OpFont.label)
+                                        .foregroundStyle(OpTheme.ink)
+                                    Text("Run `operator up` on your Mac and point your camera")
+                                        .font(OpFont.caption)
+                                        .foregroundStyle(OpTheme.muted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: "chevron.right")
+                                    .font(OpFont.caption)
+                                    .foregroundStyle(OpTheme.muted)
+                                    .accessibilityHidden(true)
+                            }
+                            .multilineTextAlignment(.leading)
+                            .opInsetRow()
+                        }
+                        .buttonStyle(OpPressStyle())
+                        .listRowInsets(EdgeInsets())
+                        .disabled(testing)
+                    } header: {
+                        Text("Quick Setup")
                     }
+                    .listRowBackground(OpTheme.surface)
+                    .listRowSeparatorTint(OpTheme.hairline)
+
+                    Section {
+                        TextField("https://mac.example.ts.net:8787", text: $hubURL)
+                            .keyboardType(.URL)
+                            .accessibilityLabel("Hub URL")
+                            .frame(minHeight: OpSpace.hit)
+
+                        SecureField("Bearer token", text: $token)
+                            .privacySensitive()
+                            .frame(minHeight: OpSpace.hit)
+                    } header: {
+                        Text("Private Tailscale Hub")
+                    } footer: {
+                        Text("The bearer token is stored in iOS Keychain. Connect to your private Tailscale network to reach the Mac Hub.")
+                            .font(OpFont.caption)
+                            .foregroundStyle(OpTheme.muted)
+                    }
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .listRowBackground(OpTheme.surface)
+                    .listRowSeparatorTint(OpTheme.hairline)
+
+                    Section {
+                        OpPrimaryButton("Test & Save Connection", systemImage: "link", isLoading: testing) {
+                            Task { await testAndSave() }
+                        }
+                        .disabled(!canTest)
+                        .listRowInsets(EdgeInsets())
+
+                        if let statusText {
+                            Label(statusText, systemImage: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(OpFont.label)
+                                .foregroundStyle(isSuccess ? OpSignal.ready.tint : OpSignal.blocked.tint)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .id("connection-result")
+                        }
+
+                        Button {
+                            store.openTailscaleApp()
+                        } label: {
+                            Label("Open Tailscale App", systemImage: "lock.shield")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(OpGhostButtonStyle())
+                        .listRowInsets(EdgeInsets())
+                    }
+                    .listRowBackground(OpTheme.surface)
+                    .listRowSeparatorTint(OpTheme.hairline)
+                }
+                .font(OpFont.body)
+                .foregroundStyle(OpTheme.ink)
+                .scrollContentBackground(.hidden)
+                .background(OpTheme.canvas)
+                .onChange(of: statusText) { _, status in
+                    if status != nil { proxy.scrollTo("connection-result", anchor: .center) }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(OpTheme.canvas)
             .navigationTitle("Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
+                        .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
                 }
             }
             .fullScreenCover(isPresented: $showQRScanner) {
@@ -131,7 +147,15 @@ struct PairingSheet: View {
             dismiss()
         } catch {
             isSuccess = false
-            statusText = error.localizedDescription
+            // A server response may echo submitted credentials. Only surface known local messages.
+            switch error {
+            case HubError.server(let code, _):
+                statusText = "Mac Hub returned HTTP \(code). Check the hub on your Mac and try again."
+            case let hubError as HubError:
+                statusText = hubError.localizedDescription
+            default:
+                statusText = "Couldn’t verify the connection. Check the hub URL and Tailscale, then try again."
+            }
             Haptics.error()
         }
     }

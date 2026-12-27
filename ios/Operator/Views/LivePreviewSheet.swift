@@ -21,6 +21,7 @@ public struct LivePreviewSheet: View {
     @State private var errorMessage: String?
     @State private var statusBanner: String?
     @State private var snapshotItem: SnapshotItem?
+    @State private var showingPorts = false
 
     public init(
         run: AgentRun,
@@ -51,73 +52,36 @@ public struct LivePreviewSheet: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                portBar
-
-                Divider().overlay(OpTheme.hairline)
-
-                ZStack {
+                if activeSession != nil || errorMessage != nil || statusBanner != nil {
+                    statusBand
+                    OpDivider()
+                }
+                Group {
                     if let session = activeSession {
                         PreviewWebView(urlString: session.preview_url, controller: webController)
-                            .ignoresSafeArea(edges: [])
-
-                        if webController.isLoading {
-                            VStack {
-                                ProgressView()
-                                    .progressViewStyle(.linear)
-                                    .tint(OpTheme.mint)
-                                Spacer()
+                            .overlay(alignment: .top) {
+                                if webController.isLoading {
+                                    ProgressView().progressViewStyle(.linear).tint(OpTheme.mint)
+                                        .allowsHitTesting(false)
+                                }
                             }
-                        }
                     } else if isLoadingState || isStartingSession {
-                        VStack(spacing: 12) {
+                        VStack(spacing: OpSpace.md) {
                             ProgressView().tint(OpTheme.mint)
-                            Text(isStartingSession ? "Starting tailnet preview proxy…" : "Probing dev server ports…")
-                                .font(.system(size: 13, design: .monospaced))
-                                .foregroundStyle(OpTheme.muted)
+                            Text(isStartingSession ? "Starting tailnet preview…" : "Checking local ports…")
+                                .font(OpFont.body).foregroundStyle(OpTheme.muted)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(OpTheme.canvas)
                     } else {
                         emptyOrPickerState
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if let banner = statusBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(OpTheme.mint)
-                        Text(banner)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(OpTheme.ink)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(OpTheme.elevated)
-                }
-
-                if let errorMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(OpTheme.crimson)
-                        Text(errorMessage)
-                            .font(.system(size: 12))
-                            .foregroundStyle(OpTheme.crimson)
-                            .lineLimit(2)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(OpTheme.crimson.opacity(0.12))
-                }
-
-                Divider().overlay(OpTheme.hairline)
-
+                OpDivider()
                 bottomBar
             }
             .background(OpTheme.canvas)
-            .navigationTitle("Live Preview")
+            .navigationTitle("Live preview")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
@@ -127,13 +91,14 @@ public struct LivePreviewSheet: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 0) {
                         if activeSession != nil {
                             Button(role: .destructive) {
                                 Task { await revokeSession() }
                             } label: {
                                 Label("Revoke", systemImage: "xmark.shield")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(OpFont.label)
+                                    .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                                     .foregroundStyle(OpTheme.crimson)
                             }
                         }
@@ -141,6 +106,7 @@ public struct LivePreviewSheet: View {
                             Task { await loadState(autoStartListening: false) }
                         } label: {
                             Image(systemName: "arrow.triangle.2.circlepath")
+                                .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                         }
                         .accessibilityLabel("Refresh detected ports")
                     }
@@ -149,10 +115,11 @@ public struct LivePreviewSheet: View {
             .fullScreenCover(item: $snapshotItem) { item in
                 AnnotationCanvasView(
                     baseImage: item.image,
-                    title: "Circle & Send Back"
+                    title: "Circle & send back"
                 ) { prompt, imageBase64, annotations in
                     try await submitAnnotation(prompt: prompt, imageBase64: imageBase64, annotations: annotations)
                 }
+                .runSheetSurface()
             }
             .task {
                 await loadState(autoStartListening: true)
@@ -160,132 +127,138 @@ public struct LivePreviewSheet: View {
         }
     }
 
-    // MARK: - Port Picker Strip
-
-    private var portBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(availablePortOptions) { info in
-                    let isSelected = (activeSession?.port ?? selectedPort) == info.port
-                    Button {
-                        Task { await startSession(port: info.port) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(info.listening ? OpTheme.mint : OpTheme.muted.opacity(0.45))
-                                .frame(width: 7, height: 7)
-                            Text(":\(info.port)")
-                                .font(.system(size: 12, weight: .black, design: .monospaced))
-                            if !info.framework.isEmpty {
-                                Text(info.framework)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .opacity(0.85)
-                            }
-                        }
-                        .foregroundStyle(isSelected ? OpTheme.canvas : OpTheme.ink)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(isSelected ? OpTheme.mint : OpTheme.surface, in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(isSelected ? OpTheme.mint : OpTheme.hairline, lineWidth: 1)
-                        )
+    // Keep the web view mounted while selecting a different port.
+    private var statusBand: some View {
+        HStack(spacing: OpSpace.sm) {
+            if let session = activeSession {
+                Button {
+                    showingPorts = true
+                } label: {
+                    HStack(spacing: OpSpace.xs) {
+                        Text(":\(String(session.port))").opTelemetry()
+                        Image(systemName: "chevron.down").font(OpFont.caption)
                     }
-                    .disabled(isStartingSession)
                 }
-
-                if let session = activeSession {
-                    Text(expiryLabel(session.expires_at))
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(OpTheme.amber)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(OpTheme.amber.opacity(0.14), in: Capsule())
+                .buttonStyle(OpGhostButtonStyle(tint: OpTheme.ink))
+                .accessibilityLabel("Change preview port")
+                .accessibilityValue(String(session.port))
+                .disabled(isStartingSession)
+                .sheet(isPresented: $showingPorts) {
+                    NavigationStack {
+                        ScrollView { portSelector.padding(OpSpace.lg) }
+                            .background(OpTheme.canvas)
+                            .navigationTitle("Preview port")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Cancel") { showingPorts = false }
+                                }
+                            }
+                    }
+                    .presentationDetents([.medium, .large])
+                    .runSheetSurface()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(OpTheme.crimson).lineLimit(2)
+            } else if let statusBanner {
+                Label(statusBanner, systemImage: "checkmark.circle").foregroundStyle(OpTheme.inkSecondary)
+            } else if isStartingSession || isLoadingState {
+                ProgressView().controlSize(.small).tint(OpTheme.sky).accessibilityLabel("Checking ports")
+            } else {
+                OpStatusPill("Live", signal: .ready, systemImage: "network")
+            }
+            Spacer(minLength: 0)
+            if let session = activeSession {
+                Text(expiryLabel(session.expires_at))
+                    .opTelemetry().foregroundStyle(OpTheme.muted)
+                    .accessibilityLabel("Time to expiry")
+                    .accessibilityValue(expiryLabel(session.expires_at))
+            }
         }
-        .background(OpTheme.surface)
+        .font(OpFont.caption)
+        .padding(.horizontal, OpSpace.md)
+        .frame(minHeight: OpSpace.hit)
+        .background(OpTheme.rail)
+    }
+
+    private var portSelector: some View {
+        OpPanel(specular: false) {
+            ForEach(Array(availablePortOptions.enumerated()), id: \.element.port) { index, info in
+                let selected = (activeSession?.port ?? selectedPort) == info.port
+                if index > 0 { OpDivider(inset: OpSpace.lg) }
+                Button {
+                    showingPorts = false
+                    Task { await startSession(port: info.port) }
+                } label: {
+                    HStack(spacing: OpSpace.md) {
+                        Text(":\(String(info.port))").opTelemetry().foregroundStyle(OpTheme.ink)
+                        if !info.framework.isEmpty {
+                            Text(info.framework).font(OpFont.label).foregroundStyle(OpTheme.inkSecondary)
+                        }
+                        Spacer(minLength: 0)
+                        if info.listening {
+                            Text("Listening").font(OpFont.caption).foregroundStyle(OpTheme.mint)
+                        }
+                        Image(systemName: "checkmark")
+                            .font(OpFont.label)
+                            .foregroundStyle(selected ? OpTheme.mint : .clear)
+                            .accessibilityHidden(true)
+                    }
+                    .opInsetRow()
+                    .background(selected ? OpTheme.subtleFill : .clear)
+                }
+                .buttonStyle(OpPressStyle())
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityValue(info.listening ? "Listening" : "Not listening")
+                .disabled(isStartingSession)
+            }
+        }
     }
 
     private var emptyOrPickerState: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("No Active Dev Server Detected", systemImage: "network.slash")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(OpTheme.ink)
-                    Text("Start your local dev server in \(run.repo_name) (e.g. port 3000 or 5173) or pick a port below to open an expiring tailnet preview.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(OpTheme.muted)
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opCard(radius: 16)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("CONNECT TO PORT")
-                        .font(.system(size: 11, weight: .black, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-
-                    HStack(spacing: 8) {
-                        TextField("Custom port (3000–9999)", text: $customPortText)
-                            .keyboardType(.numberPad)
-                            .font(.system(size: 14, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(OpTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(OpTheme.hairline, lineWidth: 1))
-
-                        Button {
-                            let port = Int(customPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? selectedPort
-                            Task { await startSession(port: port) }
-                        } label: {
-                            Text("Connect")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundStyle(OpTheme.canvas)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(OpTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .disabled(isStartingSession)
+            VStack(alignment: .leading, spacing: OpSpace.md) {
+                OpSectionHeader("Choose a port")
+                Text("Start a server in \(run.repo_name) and choose its port for a temporary tailnet preview.")
+                    .font(OpFont.body).foregroundStyle(OpTheme.muted)
+                portSelector
+                HStack(spacing: OpSpace.sm) {
+                    TextField("Custom port (3000–9999)", text: $customPortText)
+                        .keyboardType(.numberPad)
+                        .opTelemetry().foregroundStyle(OpTheme.ink)
+                        .padding(.horizontal, OpSpace.md)
+                        .frame(minHeight: OpSpace.hit)
+                        .background(OpTheme.recessed, in: RoundedRectangle(cornerRadius: OpRadius.control))
+                    Button("Connect") {
+                        let port = Int(customPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? selectedPort
+                        Task { await startSession(port: port) }
                     }
-
-                    Button {
-                        Task { await loadState(autoStartListening: true) }
-                    } label: {
-                        Label("Re-scan Local Ports", systemImage: "arrow.clockwise")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(OpTheme.sky)
+                    .buttonStyle(OpHairlineButtonStyle(tint: OpTheme.mint))
+                    .disabled(isStartingSession)
                 }
-                .padding(16)
-                .opCard(radius: 16)
+                Button {
+                    Task { await loadState(autoStartListening: true) }
+                } label: {
+                    Label("Rescan local ports", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(OpGhostButtonStyle())
             }
-            .padding(16)
+            .padding(OpSpace.lg)
         }
-        .background(OpTheme.canvas)
     }
 
-    // MARK: - Bottom Bar
-
     private var bottomBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OpSpace.sm) {
             Button {
                 webController.goBack()
                 Haptics.tap()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(webController.canGoBack ? OpTheme.ink : OpTheme.muted.opacity(0.45))
-                    .frame(width: 40, height: 40)
-                    .background(OpTheme.surface, in: Circle())
-                    .overlay(Circle().strokeBorder(OpTheme.hairline, lineWidth: 1))
             }
+            .buttonStyle(OpGhostButtonStyle())
+            .accessibilityLabel("Go back")
             .disabled(!webController.canGoBack || activeSession == nil)
 
             Button {
@@ -293,39 +266,19 @@ public struct LivePreviewSheet: View {
                 Haptics.tap()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(activeSession != nil ? OpTheme.ink : OpTheme.muted.opacity(0.45))
-                    .frame(width: 40, height: 40)
-                    .background(OpTheme.surface, in: Circle())
-                    .overlay(Circle().strokeBorder(OpTheme.hairline, lineWidth: 1))
             }
+            .buttonStyle(OpGhostButtonStyle())
+            .accessibilityLabel("Reload preview")
             .disabled(activeSession == nil)
 
-            Spacer()
-
-            Button {
+            OpPrimaryButton("Capture & annotate", systemImage: "pencil.tip.crop.circle", isLoading: isCapturing) {
                 Task { await snapAndAnnotate() }
-            } label: {
-                HStack(spacing: 7) {
-                    if isCapturing {
-                        ProgressView().controlSize(.small).tint(OpTheme.canvas)
-                    } else {
-                        Image(systemName: "pencil.tip.crop.circle.fill")
-                            .font(.system(size: 15, weight: .bold))
-                    }
-                    Text("Snap & Annotate")
-                        .font(.system(size: 14.5, weight: .bold))
-                }
-                .foregroundStyle(activeSession != nil ? OpTheme.canvas : OpTheme.muted)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .background(activeSession != nil ? OpTheme.mint : OpTheme.elevated, in: Capsule())
             }
             .disabled(activeSession == nil || isCapturing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(OpTheme.canvas)
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
     }
 
     // MARK: - Networking & Actions

@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct PulseView: View {
     @EnvironmentObject private var store: OperatorStore
@@ -8,144 +7,251 @@ struct PulseView: View {
 
     var body: some View {
         NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        hostHeroCard
-                        shortcutsGrid
-                        modulesSection
-                        usageLimitsSection
-                        servicesGrid
-                        reposSection
-                        setupSection
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.xxl) {
+                    hostHeroCard
+                    shortcutsSection
+                    usageLimitsSection
+                    modulesSection
+                    servicesSection
+                    reposSection
+                    setupSection
+                }
+                .padding(.horizontal, OpSpace.lg)
+                .padding(.vertical, OpSpace.md)
+            }
+            .background(OpTheme.canvas)
+            .navigationTitle("Pulse")
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showQuickCapture = true
+                        Haptics.tap()
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                            .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                }
-                .background(OpTheme.canvas)
-                .navigationTitle("Pulse")
-                .toolbarColorScheme(.dark, for: .navigationBar)
-                .toolbar {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            showQuickCapture = true
-                            Haptics.tap()
-                        } label: {
-                            Image(systemName: "square.and.pencil")
-                        }
-                        .accessibilityLabel("Quick note to vault")
-                        Button {
-                            Task {
-                                async let p: Void = store.refreshPulse()
-                                async let u: Void = store.refreshUsage(force: true)
-                                async let m: Void = store.refreshModules()
-                                _ = await (p, u, m)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
+                    .accessibilityLabel("Quick note to vault")
+                    Button {
+                        Haptics.tap()
+                        Task { await refreshDashboard() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .opPulse(active: store.isRefreshingPulse)
+                            .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("Refresh Pulse")
                 }
-                .refreshable {
-                    async let p: Void = store.refreshPulse()
-                    async let u: Void = store.refreshUsage(force: true)
-                    async let m: Void = store.refreshModules()
-                    _ = await (p, u, m)
-                }
-                .sheet(isPresented: $showQuickCapture) {
-                    QuickCaptureSheet()
-                        .environmentObject(store)
-                }
+            }
+            .refreshable {
+                await refreshDashboard()
+            }
+            .sheet(isPresented: $showQuickCapture) {
+                QuickCaptureSheet()
+                    .environmentObject(store)
+                    .presentationBackground(OpTheme.canvas)
+                    .presentationCornerRadius(OpRadius.sheet)
+            }
         }
     }
 
-    // MARK: - Critical Shortcuts Grid
-    private var shortcutsGrid: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("QUICK ACTIONS")
-                .font(.system(size: 11, weight: .black, design: .monospaced))
-                .foregroundStyle(OpTheme.muted)
+    private func refreshDashboard() async {
+        async let p: Void = store.refreshPulse()
+        async let u: Void = store.refreshUsage(force: true)
+        async let m: Void = store.refreshModules()
+        _ = await (p, u, m)
+    }
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                Button {
-                    store.showProjectExplorer = true
-                    Haptics.tap()
-                } label: {
-                    shortcutTile(
-                        icon: "folder.fill",
-                        tint: OpTheme.amber,
-                        title: "Projects",
-                        subtitle: store.allProjects.isEmpty ? "Browse / New" : "\(store.allProjects.count) projects"
-                    )
+    // MARK: - Hub health
+
+    private var hostHeroCard: some View {
+        OpPanel {
+            VStack(alignment: .leading, spacing: OpSpace.xs) {
+                OpSectionHeader(store.pulse?.host.hostname ?? "Mac Operator Hub") {
+                    connectionStatus
                 }
+                if let chip = store.pulse?.host.chip, !chip.isEmpty {
+                    Text(chip).opTelemetry().foregroundStyle(OpTheme.muted)
+                }
+                if showingSnapshot {
+                    Text("Showing cached readings from the last successful refresh.")
+                        .font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary)
+                }
+            }
+            .opInsetRow()
 
+            if let host = store.pulse?.host {
+                OpDivider(inset: OpSpace.lg)
+                hostReadings(host)
+            }
+            if !store.isRefreshingPulse && !hubConnected {
+                OpDivider()
+                connectionActions
+            }
+        }
+    }
+
+    private var hubConnected: Bool {
+        store.isConnected && store.connectionError == nil && !store.isTailscaleError
+    }
+
+    private var showingSnapshot: Bool { store.pulse != nil && !hubConnected }
+
+    @ViewBuilder
+    private var connectionStatus: some View {
+        if store.isRefreshingPulse {
+            OpStatusPill(store.pulse == nil ? "Loading" : "Refreshing", signal: .active,
+                         systemImage: "arrow.clockwise", active: true)
+        } else if store.isTailscaleError {
+            OpStatusPill("Tailscale offline", signal: .blocked, systemImage: "lock.slash")
+        } else if showingSnapshot {
+            OpStatusPill("Cached", signal: .pending, systemImage: "clock")
+        } else if hubConnected {
+            OpStatusPill("Connected", signal: .ready, systemImage: "checkmark")
+        } else {
+            OpStatusPill("Not connected", signal: .blocked, systemImage: "wifi.slash")
+        }
+    }
+
+    private func hostReadings(_ host: HostMetrics) -> some View {
+        let memory = OpMetricTile(
+            "Memory used", value: String(format: "%.1f GB", host.memory.used_gb),
+            caption: String(format: "%.0f GB total · %d%%", host.memory.total_gb, host.memory.percent),
+            signal: host.memory.percent > 85 ? .pending : nil
+        )
+        let disk = OpMetricTile(
+            "Disk free", value: diskSize(host.disk.free_gb),
+            caption: "\(diskSize(host.disk.total_gb)) total"
+        )
+        let load = OpMetricTile("Load average", value: host.load.first.map { String(format: "%.2f", $0) } ?? "—")
+        let uptime = OpMetricTile("Uptime", value: formatUptime(host.uptime_seconds))
+
+        return ViewThatFits(in: .horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: OpSpace.lg, verticalSpacing: OpSpace.lg) {
+                GridRow {
+                    memory
+                    disk
+                }
+                GridRow {
+                    load
+                    uptime
+                }
+            }
+            VStack(alignment: .leading, spacing: OpSpace.md) {
+                memory
+                disk
+                load
+                uptime
+            }
+        }
+        .opInsetRow()
+    }
+
+    private func diskSize(_ gb: Double) -> String {
+        gb >= 1024 ? String(format: "%.1f TB", gb / 1024) : String(format: "%.1f GB", gb)
+    }
+
+    private func formatUptime(_ seconds: Int) -> String {
+        let days = seconds / 86400
+        let hours = (seconds % 86400) / 3600
+        let minutes = (seconds % 3600) / 60
+        if days > 0 { return "\(days)d \(hours)h" }
+        return "\(hours)h \(minutes)m"
+    }
+
+    private var connectionActions: some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            if let error = store.connectionError, !error.isEmpty {
+                Text(error)
+                    .font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary)
+            }
+            if store.isTailscaleError {
+                OpPrimaryButton("Open Tailscale", systemImage: "lock.shield") {
+                    Haptics.tap()
+                    store.openTailscaleApp()
+                }
+            }
+            PulsePair {
+                Button("Retry") {
+                    Haptics.tap()
+                    Task { await store.refreshPulse() }
+                }
+                .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                .accessibilityLabel("Retry hub connection")
+            } trailing: {
+                Button("Connection settings", action: openPairing)
+                    .buttonStyle(OpGhostButtonStyle())
+            }
+        }
+        .opInsetRow()
+        .background(OpTheme.rail)
+    }
+
+    // MARK: - Shortcuts
+
+    private var shortcutsSection: some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Quick actions")
+            OpPanel {
+                Button(action: openProjects) {
+                    destination("Projects", icon: "folder",
+                                subtitle: store.allProjects.isEmpty ? "Browse or create" : "\(store.allProjects.count) projects")
+                }
+                destinationDivider
                 Button {
                     showQuickCapture = true
                     Haptics.tap()
                 } label: {
-                    shortcutTile(
-                        icon: "square.and.pencil",
-                        tint: OpTheme.mint,
-                        title: "Quick Note",
-                        subtitle: "Save to vault"
-                    )
+                    destination("Quick note", icon: "square.and.pencil", subtitle: "Save to vault")
                 }
             }
+            .buttonStyle(OpPressStyle())
         }
     }
 
-    private func shortcutTile(icon: String, tint: Color, title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Image(systemName: icon)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(tint)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(OpTheme.muted.opacity(0.6))
+    private var destinationDivider: some View {
+        OpDivider(inset: OpSpace.lg + OpSpace.section + OpSpace.md)
+    }
+
+    private func destination(_ title: String, icon: String, subtitle: String, signal: OpSignal? = nil) -> some View {
+        HStack(spacing: OpSpace.md) {
+            OpIconBadge(icon, signal: signal)
+            VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                Text(title).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                Text(subtitle).font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
             }
-            Text(title)
-                .font(.system(size: 14.5, weight: .bold))
-                .foregroundStyle(OpTheme.ink)
-                .lineLimit(1)
-            Text(subtitle)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(OpTheme.muted)
-                .lineLimit(1)
+            Spacer(minLength: 0)
+            chevron
         }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opCard(radius: 16, stroke: tint.opacity(0.22))
+        .multilineTextAlignment(.leading)
+        .opInsetRow()
+        .accessibilityElement(children: .combine)
     }
 
-    // MARK: - R5: Declarative Hub Modules
+    private var chevron: some View {
+        Image(systemName: "chevron.right")
+            .font(OpFont.caption).foregroundStyle(OpTheme.muted)
+            .accessibilityHidden(true)
+    }
+
+    // MARK: - Hub modules
+
     private var modulesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("HUB MODULES")
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-                Spacer()
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Hub modules") {
                 if store.isLoadingModules {
-                    ProgressView().controlSize(.mini).tint(OpTheme.mint)
+                    ProgressView().tint(OpTheme.sky).accessibilityLabel("Loading modules")
                 }
             }
-
-            if store.modules.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "puzzlepiece.extension")
-                        .foregroundStyle(OpTheme.muted)
-                    Text(store.isLoadingModules ? "Loading Hub modules…" : "No declarative Hub modules available.")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                }
-                .padding(13)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opCard(radius: 15)
-            } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+            OpPanel {
+                if store.modules.isEmpty {
+                    placeholder(store.isLoadingModules ? "Loading modules…" : "No hub modules available.")
+                } else {
                     ForEach(store.modules) { module in
-                        let tint = moduleAccentColor(module.accent)
+                        if module.id != store.modules.first?.id { destinationDivider }
                         NavigationLink {
                             ModuleBrowserView(module: module, client: store.client) { result in
                                 if let msg = result.message, !msg.isEmpty {
@@ -153,300 +259,173 @@ struct PulseView: View {
                                 }
                             }
                         } label: {
-                            shortcutTile(
-                                icon: module.icon.isEmpty ? "square.grid.2x2.fill" : module.icon,
-                                tint: tint,
-                                title: module.title,
-                                subtitle: module.subtitle.isEmpty ? module.id : module.subtitle
-                            )
+                            destination(module.title,
+                                        icon: module.icon.isEmpty ? "square.grid.2x2.fill" : module.icon,
+                                        subtitle: module.subtitle.isEmpty ? module.id : module.subtitle,
+                                        signal: moduleSignal(module.accent))
                         }
+                        .buttonStyle(OpPressStyle())
                     }
                 }
             }
         }
     }
 
-    private func moduleAccentColor(_ accent: String) -> Color {
+    private func moduleSignal(_ accent: String) -> OpSignal? {
         switch accent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "amber", "yellow", "warning": return OpTheme.amber
-        case "sky", "blue", "info": return OpTheme.sky
-        case "crimson", "red", "danger": return OpTheme.crimson
-        default: return OpTheme.mint
+        case "amber", "yellow", "warning": .pending
+        case "sky", "blue", "info": .active
+        case "crimson", "red", "danger": .blocked
+        case "mint", "green", "success": .ready
+        default: nil
         }
     }
 
-    // MARK: - Host Card
-    private var hostHeroCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.pulse?.host.hostname ?? "Mac Operator Hub")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(OpTheme.ink)
-                    Text(store.pulse?.host.chip ?? (store.isTailscaleError ? "Tailscale offline" : "Connecting…"))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(store.isConnected ? OpTheme.mint : OpTheme.crimson)
-                        .frame(width: 8, height: 8)
-                    Text(store.isConnected ? "LIVE" : "OFFLINE")
-                        .font(.system(size: 11, weight: .black, design: .monospaced))
-                        .foregroundStyle(store.isConnected ? OpTheme.mint : OpTheme.crimson)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(OpTheme.elevated, in: Capsule())
-            }
-
-            if let host = store.pulse?.host {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("RAM")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
-                        Spacer()
-                        Text(String(format: "%.1f / %.0f GB (%d%%)", host.memory.used_gb, host.memory.total_gb, host.memory.percent))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(OpTheme.ink)
-                    }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(OpTheme.elevated)
-                            Capsule()
-                                .fill(host.memory.percent > 85 ? OpTheme.amber : OpTheme.mint)
-                                .frame(width: max(8, geo.size.width * CGFloat(host.memory.percent) / 100.0))
-                        }
-                    }
-                    .frame(height: 6)
-                }
-
-                HStack(spacing: 12) {
-                    metricPill(label: "FREE DISK", value: String(format: "%.1f TB", host.disk.free_gb / 1024.0))
-                    metricPill(label: "LOAD", value: host.load.first.map { String(format: "%.2f", $0) } ?? "—")
-                    metricPill(label: "UPTIME", value: formatUptime(host.uptime_seconds))
-                }
-            } else if store.isTailscaleError {
-                Button {
-                    store.openTailscaleApp()
-                } label: {
-                    Label("Open Tailscale to Connect", systemImage: "lock.shield.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(OpTheme.amber)
-            }
-        }
-        .padding(16)
-        .opCard(radius: 20, stroke: store.isConnected ? OpTheme.mint.opacity(0.28) : OpTheme.hairline)
+    private func placeholder(_ message: String) -> some View {
+        Text(message).font(OpFont.caption).foregroundStyle(OpTheme.muted).opInsetRow()
     }
 
-    private func metricPill(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(OpTheme.muted)
-            Text(value)
-                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                .foregroundStyle(OpTheme.ink)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(OpTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
+    // MARK: - Usage limits
 
-    private func formatUptime(_ seconds: Int) -> String {
-        let days = seconds / 86400
-        let hrs = (seconds % 86400) / 3600
-        if days > 0 { return "\(days)d \(hrs)h" }
-        return "\(hrs)h"
-    }
-
-    // MARK: - Usage Limits (Gemini & Codex)
     private var usageLimitsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("USAGE LIMITS")
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-                Spacer()
-                Button {
-                    Task { await store.refreshUsage(force: true) }
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Usage limits") {
+                Button("Refresh") {
                     Haptics.tap()
-                } label: {
-                    Text("Refresh")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
+                    Task { await store.refreshUsage(force: true) }
                 }
+                .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                .accessibilityLabel("Refresh provider quotas")
             }
-
             if let providers = store.usage?.providers, !providers.isEmpty {
-                VStack(spacing: 10) {
-                    ForEach(providers) { prov in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 7) {
-                                Image(systemName: prov.provider == "gemini" ? "sparkles" : "chevron.left.forwardslash.chevron.right")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(prov.provider == "gemini" ? OpTheme.sky : OpTheme.mint)
-                                Text(prov.label)
-                                    .font(.system(size: 14.5, weight: .bold))
-                                    .foregroundStyle(OpTheme.ink)
-                                if !prov.plan.isEmpty {
-                                    Text(prov.plan)
-                                        .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                        .foregroundStyle(prov.provider == "gemini" ? OpTheme.sky : OpTheme.mint)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background((prov.provider == "gemini" ? OpTheme.sky : OpTheme.mint).opacity(0.15), in: Capsule())
-                                }
-                                Spacer()
-                                if !prov.available {
-                                    Text("UNAVAILABLE")
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(OpTheme.crimson)
-                                }
-                            }
-
-                            if prov.available {
-                                ForEach(prov.buckets) { bucket in
-                                    quotaBarRow(bucket)
-                                }
-                                if let extras = prov.extra_groups, !extras.isEmpty {
-                                    Divider().overlay(OpTheme.hairline)
-                                    ForEach(extras) { grp in
-                                        let summary = grp.buckets.map { "\(Int($0.remaining_percent.rounded()))% \($0.name.lowercased())" }.joined(separator: " · ")
-                                        HStack {
-                                            Text(grp.name)
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(OpTheme.muted)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(summary)
-                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(OpTheme.amber)
-                                        }
-                                    }
-                                }
-
-                                let isLowQuota = (prov.low_quota == true)
-                                    || ((prov.min_remaining_percent ?? 100) <= 15)
-                                    || prov.buckets.contains(where: { $0.remaining_percent <= 15 })
-                                if isLowQuota {
-                                    let fallback = prov.recommended_fallback
-                                        ?? store.usage?.recommended_fallback
-                                        ?? (prov.provider == "codex" ? "claude" : "codex")
-                                    let candidateRun = matchingRunForProvider(prov.provider)
-
-                                    Divider().overlay(OpTheme.hairline)
-
-                                    if let run = candidateRun {
-                                        Button {
-                                            Task { await triggerQuotaHandoff(provider: prov.provider, run: run, fallback: fallback) }
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                if handoffBusyProvider == prov.provider {
-                                                    ProgressView().controlSize(.small).tint(OpTheme.canvas)
-                                                } else {
-                                                    Image(systemName: "arrow.triangle.swap")
-                                                        .font(.system(size: 12, weight: .bold))
-                                                }
-                                                Text("Handoff Active Run → \(fallback.uppercased())")
-                                                    .font(.system(size: 12, weight: .black, design: .monospaced))
-                                                Spacer()
-                                                Text(run.repo_name)
-                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                    .opacity(0.85)
-                                            }
-                                            .foregroundStyle(OpTheme.canvas)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
-                                            .background(OpTheme.amber, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        }
-                                        .disabled(handoffBusyProvider != nil)
-                                    } else {
-                                        Button {
-                                            store.selectedAgent = fallback
-                                            store.savePreferences()
-                                            store.showToast("Default agent switched to \(fallback.uppercased())")
-                                            Haptics.success()
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Image(systemName: "arrow.triangle.swap")
-                                                    .font(.system(size: 12, weight: .bold))
-                                                Text("Switch Default → \(fallback.uppercased())")
-                                                    .font(.system(size: 12, weight: .black, design: .monospaced))
-                                                Spacer()
-                                            }
-                                            .foregroundStyle(OpTheme.amber)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                            .background(OpTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        }
-                                    }
-                                }
-                            } else if let err = prov.error, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-                        .padding(13)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .opCard(radius: 16)
-                    }
+                ForEach(providers) { provider in
+                    quotaPanel(provider)
                 }
             } else {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).tint(OpTheme.mint)
-                    Text("Checking Gemini & Codex quotas…")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
+                OpPanel {
+                    placeholder("No quota readings available. Refresh to check again.")
                 }
-                .padding(13)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opCard(radius: 16)
+            }
+        }
+    }
+
+    private func quotaPanel(_ provider: ProviderUsage) -> some View {
+        let isLowQuota = (provider.low_quota == true)
+            || ((provider.min_remaining_percent ?? 100) <= 15)
+            || provider.buckets.contains(where: { $0.remaining_percent <= 15 })
+        return OpPanel {
+            PulsePair {
+                HStack(spacing: OpSpace.sm) {
+                    OpIconBadge(provider.provider == "gemini" ? "sparkles" : "chevron.left.forwardslash.chevron.right")
+                    VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                        Text(provider.label).font(OpFont.section).foregroundStyle(OpTheme.ink)
+                        if !provider.plan.isEmpty {
+                            Text(provider.plan).font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                        }
+                    }
+                }
+            } trailing: {
+                if !provider.available {
+                    OpStatusPill("Unavailable", signal: .blocked, systemImage: "exclamationmark.circle")
+                } else if isLowQuota {
+                    OpStatusPill("Low quota", signal: .pending, systemImage: "exclamationmark.triangle")
+                }
+            }
+            .opInsetRow()
+            .accessibilityElement(children: .combine)
+
+            if provider.available {
+                ForEach(provider.buckets) { bucket in
+                    OpDivider(inset: OpSpace.lg)
+                    quotaBarRow(bucket)
+                }
+                if provider.buckets.isEmpty && (provider.extra_groups ?? []).isEmpty {
+                    OpDivider(inset: OpSpace.lg)
+                    placeholder("No quota readings available.")
+                }
+                ForEach(provider.extra_groups ?? []) { group in
+                    OpDivider(inset: OpSpace.lg)
+                    Text(group.name)
+                        .font(OpFont.label).foregroundStyle(OpTheme.inkSecondary)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.horizontal, OpSpace.lg).padding(.top, OpSpace.md)
+                    if group.buckets.isEmpty {
+                        placeholder("No quota readings available.")
+                    }
+                    ForEach(group.buckets) { bucket in
+                        quotaBarRow(bucket)
+                    }
+                }
+                if isLowQuota {
+                    OpDivider()
+                    fallbackAction(provider)
+                }
+            } else if let error = provider.error, !error.isEmpty {
+                OpDivider(inset: OpSpace.lg)
+                placeholder(error)
             }
         }
     }
 
     private func quotaBarRow(_ bucket: QuotaBucket) -> some View {
         let pct = bucket.remaining_percent
-        let barColor: Color = pct < 15 ? OpTheme.crimson : (pct < 40 ? OpTheme.amber : OpTheme.mint)
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(bucket.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(OpTheme.ink)
-                if let reset = formatResetCountdown(bucket.reset_time) {
-                    Text("· resets \(reset)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                }
-                Spacer()
+        let signal: OpSignal = pct <= 15 ? .blocked : (pct < 40 ? .pending : .ready)
+        return VStack(alignment: .leading, spacing: OpSpace.xs) {
+            PulsePair {
+                Text(bucket.name).font(OpFont.label).foregroundStyle(OpTheme.ink)
+            } trailing: {
                 Text("\(Int(pct.rounded()))% left")
-                    .font(.system(size: 12, weight: .black, design: .monospaced))
-                    .foregroundStyle(barColor)
+                    .font(OpFont.label).opTabular().foregroundStyle(signal.tint)
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(OpTheme.elevated)
-                    Capsule()
-                        .fill(barColor)
-                        .frame(width: max(6, geo.size.width * min(1.0, max(0.0, pct / 100.0))))
+            ProgressView(value: min(100, max(0, pct)), total: 100)
+                .progressViewStyle(.linear)
+                .tint(signal.tint)
+                .accessibilityHidden(true)
+            if let reset = formatResetCountdown(bucket.reset_time) {
+                Text("Resets \(reset)").opTelemetry().foregroundStyle(OpTheme.muted)
+            }
+        }
+        .opInsetRow()
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func fallbackAction(_ provider: ProviderUsage) -> some View {
+        let fallback = provider.recommended_fallback
+            ?? store.usage?.recommended_fallback
+            ?? (provider.provider == "codex" ? "claude" : "codex")
+        if let run = matchingRunForProvider(provider.provider) {
+            VStack(alignment: .leading, spacing: OpSpace.sm) {
+                Text("\(run.isActive ? "Active run" : "Run") · \(run.repo_name)")
+                    .font(OpFont.caption).foregroundStyle(OpTheme.inkSecondary)
+                OpPrimaryButton("Hand off to \(fallback.uppercased())", systemImage: "arrow.triangle.swap",
+                                isLoading: handoffBusyProvider == provider.provider) {
+                    Task { await triggerQuotaHandoff(provider: provider.provider, run: run, fallback: fallback) }
                 }
+                .accessibilityHint("Hands off the run for \(run.repo_name).")
+                .disabled(handoffBusyProvider != nil)
             }
-            .frame(height: 6)
+            .opInsetRow()
+        } else {
+            Button {
+                store.selectedAgent = fallback
+                store.savePreferences()
+                store.showToast("Default agent switched to \(fallback.uppercased())")
+            } label: {
+                Label("Change default to \(fallback.uppercased())", systemImage: "arrow.triangle.swap")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+            .padding(.horizontal, OpSpace.sm)
         }
     }
 
     private func formatResetCountdown(_ iso: String?) -> String? {
         guard let iso, !iso.isEmpty else { return nil }
         let f = ISO8601DateFormatter()
-        guard let target = f.date(from: iso) else { return nil }
+        let standard = f.date(from: iso)
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let target = standard ?? f.date(from: iso) else { return nil }
         let secs = Int(target.timeIntervalSinceNow)
         if secs <= 0 { return "soon" }
         let days = secs / 86400
@@ -469,6 +448,7 @@ struct PulseView: View {
     }
 
     private func triggerQuotaHandoff(provider: String, run: AgentRun, fallback: String) async {
+        guard handoffBusyProvider == nil else { return }
         handoffBusyProvider = provider
         defer { handoffBusyProvider = nil }
         Haptics.firm()
@@ -480,241 +460,209 @@ struct PulseView: View {
         }
     }
 
-    // MARK: - Services Grid
-    private var servicesGrid: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("STACK")
-                .font(.system(size: 11, weight: .black, design: .monospaced))
-                .foregroundStyle(OpTheme.muted)
+    // MARK: - Services
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                ForEach(store.pulse?.services ?? []) { svc in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(svc.online ? OpTheme.mint : OpTheme.crimson)
-                                .frame(width: 7, height: 7)
-                            Text(svc.name)
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(OpTheme.ink)
-                                .lineLimit(1)
-                        }
-                        Text(svc.detail)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
-                            .lineLimit(1)
+    private var servicesSection: some View {
+        let services = store.pulse?.services ?? []
+        return VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Services") {
+                if showingSnapshot {
+                    Text("Cached")
+                }
+            }
+            OpPanel {
+                if services.isEmpty {
+                    placeholder(store.isRefreshingPulse ? "Checking services…" : "No service readings available.")
+                }
+                ForEach(services) { service in
+                    if service.id != services.first?.id {
+                        OpDivider(inset: OpSpace.lg)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 15)
+                    VStack(alignment: .leading, spacing: OpSpace.xs) {
+                        PulsePair {
+                            Text(service.name).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                        } trailing: {
+                            Label(service.online ? "Online" : "Offline",
+                                  systemImage: service.online ? "checkmark.circle" : "xmark.circle")
+                                .font(OpFont.caption)
+                                .foregroundStyle(service.online ? OpTheme.mint : OpTheme.crimson)
+                        }
+                        if !service.detail.isEmpty {
+                            Text(service.detail).font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
+                        }
+                    }
+                    .opInsetRow()
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
     }
 
-    // MARK: - Active Repos
+    // MARK: - Workspaces
+
+    private func openProjects() {
+        store.showProjectExplorer = true
+        Haptics.tap()
+    }
+
     private var reposSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("PROJECTS (\(store.allProjects.count))")
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-                Spacer()
-                Button {
-                    store.showProjectExplorer = true
-                    Haptics.tap()
-                } label: {
-                    Label("Browse Tree / New", systemImage: "folder.badge.plus")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
+        let repos = store.pulse?.repos.prefix(8) ?? []
+        return VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Active repositories") {
+                Button(action: openProjects) {
+                    Label("Projects (\(store.allProjects.count))", systemImage: "folder.badge.plus").opTabular()
                 }
+                .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                .accessibilityHint("Browse or create a project.")
             }
-
-            ForEach(store.pulse?.repos.prefix(8) ?? []) { repo in
-                Button {
-                    store.selectWorkspace(path: repo.path, label: repo.name)
-                    store.mode = .agent
-                    store.selectedTab = .command
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(repo.name)
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(OpTheme.ink)
-                            Spacer()
-                            if repo.dirty > 0 {
-                                Text("\(repo.dirty) dirty")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(OpTheme.amber)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(OpTheme.amber.opacity(0.15), in: Capsule())
-                            }
-                            Text(repo.branch)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(OpTheme.muted)
-                        }
-                        if !repo.last_commit.isEmpty {
-                            Text(repo.last_commit)
-                                .font(.system(size: 12))
-                                .foregroundStyle(OpTheme.muted)
-                                .lineLimit(1)
-                        }
+            OpPanel {
+                if repos.isEmpty {
+                    placeholder("No active repositories to display.")
+                }
+                ForEach(repos) { repo in
+                    if repo.id != repos.first?.id { OpDivider(inset: OpSpace.lg) }
+                    Button {
+                        store.selectWorkspace(path: repo.path, label: repo.name)
+                        store.mode = .agent
+                        store.selectedTab = .command
+                    } label: {
+                        repoRow(repo)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 15)
+                    .buttonStyle(OpPressStyle())
+                    .accessibilityHint("Opens this workspace in Agent mode.")
                 }
             }
         }
     }
 
-    // MARK: - Powerhouse Setup & Preferences
-    private var setupSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("POWERHOUSE SETUP")
-                .font(.system(size: 11, weight: .black, design: .monospaced))
-                .foregroundStyle(OpTheme.muted)
-
-            VStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Action Button", systemImage: "button.vertical.left.press.fill")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
-                    Text("Settings → Action Button → Shortcut → select **Ask Operator (Voice)**. One press anywhere launches instant voice command.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(OpTheme.muted)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Divider().overlay(OpTheme.hairline)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Defaults", systemImage: "cpu")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(OpTheme.ink)
-                    HStack {
-                        Text("Brain model")
-                            .font(.system(size: 13))
-                            .foregroundStyle(OpTheme.muted)
-                        Spacer()
-                        Menu {
-                            Button {
-                                store.selectedModel = "auto"
-                                store.savePreferences()
-                                Haptics.tap()
-                            } label: {
-                                Label("Auto (TensorFold + Vision)", systemImage: store.selectedModel == "auto" ? "checkmark" : "sparkles")
-                            }
-                            ForEach(store.models.filter { $0.id != "auto" }) { m in
-                                Button {
-                                    store.selectedModel = m.id
-                                    store.savePreferences()
-                                    Haptics.tap()
-                                } label: {
-                                    HStack {
-                                        Text(m.vision ? "\(m.label) · Vision" : m.label)
-                                        if store.selectedModel == m.id { Image(systemName: "checkmark") }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(store.activeModelShortLabel)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(OpTheme.mint)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(OpTheme.elevated, in: Capsule())
-                        }
-                    }
-                    HStack {
-                        Text("Default agent")
-                            .font(.system(size: 13))
-                            .foregroundStyle(OpTheme.muted)
-                        Spacer()
-                        Menu {
-                            ForEach(store.availableAgents, id: \.self) { a in
-                                Button {
-                                    store.selectedAgent = a
-                                    store.savePreferences()
-                                    Haptics.tap()
-                                } label: {
-                                    HStack {
-                                        Text(a.uppercased())
-                                        if store.selectedAgent == a { Image(systemName: "checkmark") }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(store.selectedAgent.uppercased())
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(OpTheme.amber)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(OpTheme.elevated, in: Capsule())
-                        }
-                    }
-                    HStack {
-                        Text("Default effort")
-                            .font(.system(size: 13))
-                            .foregroundStyle(OpTheme.muted)
-                        Spacer()
-                        Menu {
-                            ForEach(EffortLevel.allCases) { item in
-                                Button {
-                                    store.selectedEffort = item.rawValue
-                                    store.savePreferences()
-                                    Haptics.tap()
-                                } label: {
-                                    HStack {
-                                        Text(item.label)
-                                        if store.selectedEffort == item.rawValue { Image(systemName: "checkmark") }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text((EffortLevel(rawValue: store.selectedEffort) ?? .medium).shortLabel)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(OpTheme.sky)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(OpTheme.elevated, in: Capsule())
-                        }
+    private func repoRow(_ repo: RepoInfo) -> some View {
+        HStack(spacing: OpSpace.sm) {
+            VStack(alignment: .leading, spacing: OpSpace.xs) {
+                PulsePair {
+                    Text(repo.name).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                } trailing: {
+                    if repo.dirty > 0 {
+                        Text("\(repo.dirty) dirty").opTelemetry().foregroundStyle(OpTheme.amber)
                     }
                 }
-
-                Divider().overlay(OpTheme.hairline)
-
-                HStack {
-                    Button {
-                        store.showPairing = true
-                    } label: {
-                        Label("Connection & Token", systemImage: "key.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(OpTheme.ink)
-                    }
-                    Spacer()
-                    Label("Photos Read-Only", systemImage: "shield.checkmark.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
+                if !repo.branch.isEmpty {
+                    Text(repo.branch).opTelemetry().foregroundStyle(OpTheme.inkSecondary)
+                        .accessibilityLabel("Branch \(repo.branch)")
+                }
+                if !repo.last_commit.isEmpty {
+                    Text(repo.last_commit).font(OpFont.caption).foregroundStyle(OpTheme.muted)
                 }
             }
-            .padding(14)
-            .opCard(radius: 18)
+            chevron
         }
+        .multilineTextAlignment(.leading)
+        .opInsetRow()
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Defaults and settings
+
+    private var modelOptions: [(id: String, label: String)] {
+        [("auto", "Auto (TensorFold + Vision)")] + store.models.filter { $0.id != "auto" }.map {
+            ($0.id, $0.vision ? "\($0.label) · Vision" : $0.label)
+        }
+    }
+
+    private var setupSection: some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Defaults")
+            OpPanel {
+                preferenceMenu("Brain model", value: store.activeModelShortLabel,
+                               selection: $store.selectedModel, options: modelOptions)
+                OpDivider(inset: OpSpace.lg)
+                preferenceMenu("Default agent", value: store.selectedAgent.uppercased(),
+                               selection: $store.selectedAgent, options: store.availableAgents.map { ($0, $0.uppercased()) })
+                OpDivider(inset: OpSpace.lg)
+                preferenceMenu("Default effort", value: (EffortLevel(rawValue: store.selectedEffort) ?? .medium).shortLabel,
+                               selection: $store.selectedEffort, options: EffortLevel.allCases.map { ($0.rawValue, $0.label) })
+            }
+
+            OpSectionHeader("Settings").padding(.top, OpSpace.lg)
+            OpPanel {
+                Button(action: openPairing) {
+                    destination("Connection & token", icon: "key", subtitle: "Pair with the Mac hub")
+                }
+                .buttonStyle(OpPressStyle())
+                OpDivider(inset: OpSpace.lg)
+                OpKeyValueRow("Photos", value: "Read-only")
+                OpDivider(inset: OpSpace.lg)
+                VStack(alignment: .leading, spacing: OpSpace.xs) {
+                    Text("Action Button")
+                        .font(OpFont.label).foregroundStyle(OpTheme.ink)
+                    Text("In Settings, open Action Button → Shortcut and choose **Ask Operator (Voice)** to launch a voice command.")
+                        .font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                }
+                .opInsetRow()
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func openPairing() {
+        Haptics.tap()
+        store.showPairing = true
+    }
+
+    // A saved model or agent may be absent from the hub's current list.
+    private func preferenceMenu(_ title: String, value: String, selection: Binding<String>,
+                                options: [(id: String, label: String)]) -> some View {
+        Menu {
+            ForEach(options, id: \.id) { option in
+                let selected = selection.wrappedValue == option.id
+                Button {
+                    selection.wrappedValue = option.id
+                    store.savePreferences()
+                    if !selected { Haptics.selection() }
+                } label: {
+                    if selected {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        } label: {
+            PulsePair {
+                Text(title).font(OpFont.label).foregroundStyle(OpTheme.ink)
+            } trailing: {
+                HStack(spacing: OpSpace.sm) {
+                    Text(value).font(OpFont.label)
+                    Image(systemName: "chevron.up.chevron.down").font(OpFont.caption).accessibilityHidden(true)
+                }
+                .foregroundStyle(OpTheme.mint)
+            }
+            .multilineTextAlignment(.leading)
+            .opInsetRow()
+        }
+        .buttonStyle(OpPressStyle())
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
+}
+
+private struct PulsePair<Leading: View, Trailing: View>: View {
+    @ViewBuilder let leading: Leading
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: OpSpace.sm) {
+                leading
+                Spacer(minLength: 0)
+                trailing
+            }
+            VStack(alignment: .leading, spacing: OpSpace.xs) {
+                leading
+                trailing
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -727,29 +675,27 @@ private struct QuickCaptureSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    TextField("Note title", text: $title)
-                        .font(.system(size: 15, weight: .semibold))
-                    TextField("Write thought, todo, or link…", text: $bodyText, axis: .vertical)
-                        .lineLimit(4...10)
-                        .font(.system(size: 14.5))
-                } header: {
-                    Text("Save to Notes Vault Inbox")
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(OpTheme.canvas)
-            .navigationTitle("Quick Note")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpSpace.lg) {
+                    OpSectionHeader("Notes Vault Inbox")
+                    OpPanel {
+                        TextField("Note title (optional)", text: $title,
+                                  prompt: Text("Note title (optional)").foregroundColor(OpTheme.muted))
+                            .font(OpFont.section)
+                            .frame(minHeight: OpSpace.hit)
+                            .opInsetRow(vertical: OpSpace.xs)
+                        OpDivider(inset: OpSpace.lg)
+                        TextField("Note body", text: $bodyText,
+                                  prompt: Text("Write a thought, task or link…").foregroundColor(OpTheme.muted),
+                                  axis: .vertical)
+                            .lineLimit(4...10)
+                            .font(OpFont.body)
+                            .opInsetRow()
+                    }
+                    .foregroundStyle(OpTheme.ink)
+                    OpPrimaryButton("Save note", systemImage: "square.and.arrow.down", isLoading: saving) {
+                        saving = true
                         Task {
-                            saving = true
                             await store.saveToObsidian(
                                 title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Mobile Note" : title,
                                 body: bodyText
@@ -757,14 +703,18 @@ private struct QuickCaptureSheet: View {
                             saving = false
                             dismiss()
                         }
-                    } label: {
-                        if saving {
-                            ProgressView().tint(OpTheme.mint)
-                        } else {
-                            Text("Save").font(.system(size: 15, weight: .bold)).foregroundStyle(OpTheme.mint)
-                        }
                     }
                     .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
+                }
+                .padding(OpSpace.lg)
+            }
+            .background(OpTheme.canvas)
+            .navigationTitle("Quick note")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                        .buttonStyle(OpGhostButtonStyle())
                 }
             }
         }

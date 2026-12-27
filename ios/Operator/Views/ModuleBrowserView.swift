@@ -24,51 +24,45 @@ public struct ModuleBrowserView: View {
     }
 
     private var accentColor: Color {
-        toneColor(module.accent)
+        toneSignal(module.accent)?.tint ?? OpTheme.muted
     }
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let detail {
-                    if !detail.cards.isEmpty {
-                        cardsGrid(detail.cards)
-                    }
+            VStack(alignment: .leading, spacing: OpSpace.xl) {
+                if let errorMessage {
+                    loadError(errorMessage)
+                }
 
+                if let detail {
+                    if !module.subtitle.isEmpty {
+                        HStack(spacing: OpSpace.md) {
+                            OpIconBadge(module.icon.isEmpty ? "square.grid.2x2" : module.icon,
+                                        signal: toneSignal(module.accent))
+                            Text(module.subtitle)
+                                .font(OpFont.body)
+                                .foregroundStyle(OpTheme.inkSecondary)
+                        }
+                    }
+                    if !detail.cards.isEmpty {
+                        metrics(detail.cards)
+                    }
                     let facets = detail.facetGroups.filter { !$0.options.isEmpty }
-                    if !facets.isEmpty {
+                    if !facets.isEmpty || !selectedFacets.isEmpty {
                         facetFiltersSection(facets)
                     }
-
                     itemsSection(detail.items)
                 } else if isLoading {
-                    HStack(spacing: 10) {
-                        ProgressView().tint(accentColor)
-                        Text("Loading \(module.title)…")
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 16)
-                } else if let errorMessage {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(OpTheme.crimson)
-                        Button("Retry") {
-                            Task { await loadModule() }
-                        }
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 16)
+                    ProgressView("Loading \(module.title)…")
+                        .tint(accentColor)
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, OpSpace.xxl)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, OpSpace.lg)
+            .padding(.vertical, OpSpace.md)
         }
         .background(OpTheme.canvas)
         .navigationTitle(module.title)
@@ -95,13 +89,16 @@ public struct ModuleBrowserView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 if isLoading && detail != nil {
                     ProgressView().controlSize(.small).tint(accentColor)
+                        .accessibilityLabel("Refreshing \(module.title)")
                 } else {
                     Button {
                         Task { await loadModule() }
                         Haptics.tap()
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                     }
+                    .accessibilityLabel("Refresh \(module.title)")
                 }
             }
         }
@@ -111,173 +108,191 @@ public struct ModuleBrowserView: View {
                 item: item,
                 client: client
             ) { result in
+                // Pulse provides success feedback when it shows the server message.
+                if onActionResult == nil || (result.message ?? "").isEmpty {
+                    Haptics.success()
+                }
                 onActionResult?(result)
                 Task { await loadModule() }
             }
+            .presentationBackground(OpTheme.canvas)
+            .presentationCornerRadius(OpRadius.sheet)
         }
-        .task {
-            await loadModule()
-        }
+        .task { await loadModule() }
     }
 
-    // MARK: - KPI Cards
-
-    private func cardsGrid(_ cards: [ModuleCard]) -> some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-            ForEach(cards) { card in
-                let tint = toneColor(card.tone)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(card.label.uppercased())
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                        .lineLimit(1)
-                    Text(card.value)
-                        .font(.system(size: 19, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .padding(13)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opCard(radius: 15, stroke: tint.opacity(0.24))
+    private func loadError(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: OpSpace.xs) {
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(OpFont.label)
+                .foregroundStyle(OpTheme.crimson)
+            Button("Retry") {
+                Haptics.tap()
+                Task { await loadModule() }
             }
+            .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
         }
+        .opInsetRow()
+        .background(OpTheme.crimsonSoft)
     }
 
-    // MARK: - Multi-Facet Filters
+    // MARK: - Module readings
 
-    private func facetFiltersSection(_ facets: [ModuleFacet]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("FILTERS")
-                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-                Spacer()
-                if !selectedFacets.isEmpty {
-                    Button("Clear") {
-                        selectedFacets.removeAll()
-                        Haptics.tap()
-                        Task { await loadModule() }
+    private func metrics(_ cards: [ModuleCard]) -> some View {
+        OpPanel {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .lastTextBaseline, spacing: OpSpace.lg) {
+                    ForEach(cards) { card in
+                        metric(card)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(OpTheme.mint)
                 }
-            }
-
-            ForEach(facets) { facet in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text(facet.label.uppercased())
-                            .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                            .foregroundStyle(OpTheme.muted)
-                            .padding(.trailing, 2)
-
-                        ForEach(facet.options) { option in
-                            let isSelected = selectedFacets[facet.key] == option.value
-                            Button {
-                                if isSelected {
-                                    selectedFacets.removeValue(forKey: facet.key)
-                                } else {
-                                    selectedFacets[facet.key] = option.value
+                if cards.count > 2 {
+                    // The gaps flex so each column can keep its widest reading intact.
+                    Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: OpSpace.md) {
+                        ForEach(Array(stride(from: 0, to: cards.count, by: 2)), id: \.self) { index in
+                            GridRow(alignment: .lastTextBaseline) {
+                                metric(cards[index]).fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: OpSpace.lg)
+                                if index + 1 < cards.count {
+                                    metric(cards[index + 1]).fixedSize(horizontal: true, vertical: false)
                                 }
-                                Haptics.tap()
-                                Task { await loadModule() }
-                            } label: {
-                                Text(option.label)
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(isSelected ? OpTheme.canvas : OpTheme.ink)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5.5)
-                                    .background(isSelected ? accentColor : OpTheme.surface, in: Capsule())
-                                    .overlay(
-                                        Capsule().strokeBorder(isSelected ? accentColor : OpTheme.hairline, lineWidth: 1)
-                                    )
+                                Spacer(minLength: 0)
                             }
                         }
                     }
                 }
+                VStack(alignment: .leading, spacing: OpSpace.md) {
+                    ForEach(cards) { card in metric(card) }
+                }
+            }
+            .opInsetRow(vertical: OpSpace.lg)
+        }
+    }
+
+    private func metric(_ card: ModuleCard) -> some View {
+        OpMetricTile(card.label, value: card.value, signal: toneSignal(card.tone))
+    }
+
+    // MARK: - Facets
+
+    private func facetFiltersSection(_ facets: [ModuleFacet]) -> some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Filters") {
+                if !selectedFacets.isEmpty {
+                    Button("Clear") {
+                        selectedFacets.removeAll()
+                        Haptics.selection()
+                        Task { await loadModule() }
+                    }
+                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                    .accessibilityLabel("Clear all filters")
+                }
+            }
+
+            if !facets.isEmpty {
+                OpPanel(fill: OpTheme.rail, specular: false) {
+                    ForEach(Array(facets.enumerated()), id: \.element.id) { index, facet in
+                        if index > 0 { OpDivider(inset: OpSpace.lg) }
+                        facetMenu(facet)
+                    }
+                }
             }
         }
     }
 
-    // MARK: - Items List
-
-    private func itemsSection(_ items: [ModuleItem]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("ITEMS (\(items.count))")
-                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.muted)
-                Spacer()
-                if !module.subtitle.isEmpty {
-                    Text(module.subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(OpTheme.muted)
-                        .lineLimit(1)
+    private func facetMenu(_ facet: ModuleFacet) -> some View {
+        let selected = selectedFacets[facet.key]
+        let value = facet.options.first { $0.value == selected }?.label ?? selected ?? "All"
+        return Menu {
+            Button {
+                setFacet(facet.key, value: nil)
+            } label: {
+                if selected == nil {
+                    Label("All", systemImage: "checkmark")
+                } else {
+                    Text("All")
                 }
             }
+            .accessibilityAddTraits(selected == nil ? .isSelected : [])
+            ForEach(facet.options) { option in
+                let isSelected = selected == option.value
+                Button {
+                    setFacet(facet.key, value: isSelected ? nil : option.value)
+                } label: {
+                    if isSelected {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        } label: {
+            HStack(spacing: OpSpace.sm) {
+                OpKeyValueRow(facet.label, value: value, signal: selected == nil ? nil : .ready)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(OpFont.caption)
+                    .foregroundStyle(OpTheme.inkSecondary)
+                    .accessibilityHidden(true)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.trailing, OpSpace.lg)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OpPressStyle())
+        .accessibilityLabel(facet.label)
+        .accessibilityValue(value)
+    }
 
+    private func setFacet(_ key: String, value: String?) {
+        guard selectedFacets[key] != value else { return }
+        selectedFacets[key] = value
+        Haptics.selection()
+        Task { await loadModule() }
+    }
+
+    // MARK: - Results
+
+    private func itemsSection(_ items: [ModuleItem]) -> some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Items") {
+                Text("\(items.count)").opTabular()
+                    .accessibilityLabel("\(items.count) items")
+            }
             if items.isEmpty {
                 ContentUnavailableView(
                     "No matching items",
                     systemImage: module.icon.isEmpty ? "tray" : module.icon,
                     description: Text("Try clearing filters or changing your search query.")
                 )
-                .padding(.vertical, 24)
-                .frame(maxWidth: .infinity)
-                .opCard(radius: 16)
+                .foregroundStyle(OpTheme.inkSecondary)
+                .padding(.vertical, OpSpace.xxl)
             } else {
-                VStack(spacing: 10) {
-                    ForEach(items) { item in
+                OpPanel {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 { OpDivider(inset: OpSpace.lg) }
                         Button {
                             selectedItem = item
                             Haptics.tap()
                         } label: {
-                            moduleItemRow(item)
+                            HStack(spacing: OpSpace.sm) {
+                                ModuleItemHeading(item: item, isDetail: false)
+                                Image(systemName: "chevron.right")
+                                    .font(OpFont.caption.weight(.semibold))
+                                    .foregroundStyle(OpTheme.muted)
+                                    .accessibilityHidden(true)
+                            }
+                            .opInsetRow()
+                            .accessibilityElement(children: .combine)
                         }
+                        .buttonStyle(OpPressStyle())
+                        .accessibilityHint("Shows item details")
                     }
                 }
             }
         }
-    }
-
-    private func moduleItemRow(_ item: ModuleItem) -> some View {
-        let tint = toneColor(item.tone)
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title)
-                    .font(.system(size: 14.5, weight: .bold))
-                    .foregroundStyle(OpTheme.ink)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(OpTheme.muted)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if !item.badge.isEmpty {
-                Text(item.badge)
-                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(tint.opacity(0.15), in: Capsule())
-            }
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(OpTheme.muted.opacity(0.6))
-        }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opCard(radius: 15, stroke: tint.opacity(0.18))
     }
 
     // MARK: - Networking
@@ -294,6 +309,50 @@ public struct ModuleBrowserView: View {
             )
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct ModuleItemHeading: View {
+    let item: ModuleItem
+    let isDetail: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: OpSpace.xs) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: OpSpace.sm) {
+                    title
+                    Spacer(minLength: 0)
+                    badge
+                }
+                VStack(alignment: .leading, spacing: OpSpace.xs) {
+                    title
+                    badge
+                }
+            }
+            if !item.subtitle.isEmpty {
+                Text(item.subtitle)
+                    .font(isDetail ? OpFont.body : OpFont.caption)
+                    .foregroundStyle(isDetail ? OpTheme.inkSecondary : OpTheme.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+    }
+
+    private var title: some View {
+        Text(item.title)
+            .font(isDetail ? OpFont.display : OpFont.label)
+            .foregroundStyle(OpTheme.ink)
+            .accessibilityAddTraits(isDetail ? .isHeader : [])
+    }
+
+    @ViewBuilder
+    private var badge: some View {
+        if !item.badge.isEmpty {
+            Text(item.badge)
+                .font(OpFont.caption.weight(.semibold)).opTabular()
+                .foregroundStyle(toneSignal(item.tone)?.tint ?? OpTheme.inkSecondary)
         }
     }
 }
@@ -330,47 +389,41 @@ private struct ModuleDetailSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerCard
+                VStack(alignment: .leading, spacing: OpSpace.lg) {
+                    ModuleItemHeading(item: item, isDetail: true)
+                    if !item.facets.isEmpty {
+                        Text(item.facets.sorted(by: { $0.key < $1.key })
+                            .map { "\($0.key): \($0.value)" }.joined(separator: " · "))
+                            .font(OpFont.caption).opTabular()
+                            .foregroundStyle(OpTheme.muted)
+                    }
 
                     if !currentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
+                        OpDivider()
+                        VStack(alignment: .leading, spacing: OpSpace.sm) {
                             ForEach(Array(currentMarkdown.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
                                 markdownLine(line)
                             }
                         }
-                        .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .opCard(radius: 16)
                     }
 
                     if let actionFeedback, !actionFeedback.isEmpty {
-                        Label(actionFeedback, systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(OpTheme.mint)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .opCard(radius: 14, stroke: OpTheme.mint.opacity(0.35))
-                    }
-
-                    if let actionError, !actionError.isEmpty {
-                        Label(actionError, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(OpTheme.crimson)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .opCard(radius: 14, stroke: OpTheme.crimson.opacity(0.35))
+                        outcome(actionFeedback, signal: .ready, systemImage: "checkmark.circle.fill")
+                    } else if let actionError, !actionError.isEmpty {
+                        outcome(actionError, signal: .blocked, systemImage: "exclamationmark.triangle.fill")
                     }
 
                     if !item.actions.isEmpty {
-                        VStack(spacing: 10) {
+                        VStack(spacing: OpSpace.sm) {
                             ForEach(item.actions) { action in
                                 actionButton(action)
                             }
                         }
+                        .disabled(runningActionID != nil)
                     }
                 }
-                .padding(16)
+                .padding(OpSpace.lg)
             }
             .background(OpTheme.canvas)
             .navigationTitle(module.title)
@@ -379,10 +432,11 @@ private struct ModuleDetailSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
+                        .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
                 }
             }
             .confirmationDialog(
-                pendingConfirmAction?.label ?? "Confirm Action",
+                pendingConfirmAction?.label ?? "Confirm action",
                 isPresented: Binding(
                     get: { pendingConfirmAction != nil },
                     set: { if !$0 { pendingConfirmAction = nil } }
@@ -390,7 +444,7 @@ private struct ModuleDetailSheet: View {
                 titleVisibility: .visible
             ) {
                 if let action = pendingConfirmAction {
-                    Button(action.label, role: action.style == "destructive" || action.style == "danger" ? .destructive : nil) {
+                    Button(action.label, role: action.isDestructive ? .destructive : nil) {
                         Task { await runAction(action) }
                     }
                 }
@@ -405,108 +459,99 @@ private struct ModuleDetailSheet: View {
         }
     }
 
-    private var headerCard: some View {
-        let tint = toneColor(item.tone)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                Text(item.title)
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(OpTheme.ink)
-                Spacer()
-                if !item.badge.isEmpty {
-                    Text(item.badge)
-                        .font(.system(size: 11, weight: .black, design: .monospaced))
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(tint.opacity(0.16), in: Capsule())
-                }
-            }
-            if !item.subtitle.isEmpty {
-                Text(item.subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(OpTheme.muted)
-            }
-            if !item.facets.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(item.facets.sorted(by: { $0.key < $1.key }), id: \.key) { key, val in
-                            Text("\(key): \(val)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(OpTheme.sky)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(OpTheme.elevated, in: Capsule())
-                        }
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opCard(radius: 16, stroke: tint.opacity(0.25))
-    }
-
     @ViewBuilder
     private func markdownLine(_ line: String) -> some View {
         if line.hasPrefix("### ") {
-            inlineMarkdown(String(line.dropFirst(4)), size: 15, weight: .bold)
-                .padding(.top, 4)
+            inlineMarkdown(String(line.dropFirst(4)))
+                .font(OpFont.label)
+                .padding(.top, OpSpace.xs)
+                .accessibilityAddTraits(.isHeader)
         } else if line.hasPrefix("## ") {
-            inlineMarkdown(String(line.dropFirst(3)), size: 16, weight: .bold)
-                .padding(.top, 5)
+            inlineMarkdown(String(line.dropFirst(3)))
+                .font(OpFont.section)
+                .padding(.top, OpSpace.sm)
+                .accessibilityAddTraits(.isHeader)
         } else if line.hasPrefix("# ") {
-            inlineMarkdown(String(line.dropFirst(2)), size: 17, weight: .bold)
-                .padding(.top, 6)
+            inlineMarkdown(String(line.dropFirst(2)))
+                .font(OpFont.section.bold())
+                .padding(.top, OpSpace.md)
+                .accessibilityAddTraits(.isHeader)
         } else if line.isEmpty {
-            Spacer().frame(height: 2)
+            Spacer(minLength: OpSpace.xxs)
         } else {
-            inlineMarkdown(line, size: 14, weight: .regular)
+            inlineMarkdown(line).font(OpFont.body)
         }
     }
 
-    private func inlineMarkdown(_ text: String, size: CGFloat, weight: Font.Weight) -> some View {
+    private func inlineMarkdown(_ text: String) -> some View {
         let attr = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
         return Text(attr)
-            .font(.system(size: size, weight: weight))
             .foregroundStyle(OpTheme.ink)
             .textSelection(.enabled)
     }
 
+    private func outcome(_ message: String, signal: OpSignal, systemImage: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: OpSpace.sm) {
+            Image(systemName: systemImage).accessibilityHidden(true)
+            Text(message).font(OpFont.label)
+        }
+        .foregroundStyle(signal.tint)
+        .opInsetRow()
+        .background(signal.soft)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(signal == .ready ? "Success, \(message)" : "Error, \(message)")
+    }
+
+    @ViewBuilder
     private func actionButton(_ action: ModuleAction) -> some View {
         let isRunning = runningActionID == action.id
-        let isDestructive = action.style == "destructive" || action.style == "danger"
-        let isPrimary = action.style == "primary" || action.style == "mint"
-        let fillColor: Color = isDestructive ? OpTheme.crimson : (isPrimary ? OpTheme.mint : OpTheme.elevated)
-        let textColor: Color = (isDestructive || isPrimary) ? OpTheme.canvas : OpTheme.ink
-
-        return Button {
-            if let confirm = action.confirm_text, !confirm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pendingConfirmAction = action
-            } else {
-                Task { await runAction(action) }
+        if action.isDestructive {
+            Button(role: .destructive) {
+                requestAction(action)
+            } label: {
+                actionLabel(action)
             }
-        } label: {
-            HStack(spacing: 8) {
-                if isRunning {
-                    ProgressView().controlSize(.small).tint(textColor)
-                }
-                Text(action.label)
-                    .font(.system(size: 14.5, weight: .bold))
+            .buttonStyle(OpHairlineButtonStyle(tint: OpTheme.crimson))
+            .accessibilityHint("Destructive action")
+        } else if action.id == item.actions.first(where: { $0.style == "primary" || $0.style == "mint" })?.id {
+            OpPrimaryButton(action.label, isLoading: isRunning) {
+                requestAction(action)
             }
-            .foregroundStyle(textColor)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .background(fillColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isDestructive || isPrimary ? Color.clear : OpTheme.hairline, lineWidth: 1)
-            )
+        } else if action.style == "ghost" {
+            Button { requestAction(action) } label: { actionLabel(action) }
+                .buttonStyle(OpGhostButtonStyle())
+        } else {
+            Button { requestAction(action) } label: { actionLabel(action) }
+                .buttonStyle(OpHairlineButtonStyle())
         }
-        .disabled(runningActionID != nil)
+    }
+
+    private func actionLabel(_ action: ModuleAction) -> some View {
+        let isRunning = runningActionID == action.id
+        return HStack(spacing: OpSpace.sm) {
+            if isRunning {
+                ProgressView().controlSize(.small).tint(OpTheme.inkSecondary).accessibilityHidden(true)
+            } else if action.isDestructive {
+                Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+            }
+            Text(action.label)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(isRunning ? "In progress" : "")
+    }
+
+    private func requestAction(_ action: ModuleAction) {
+        guard runningActionID == nil else { return }
+        if let confirm = action.confirm_text, !confirm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingConfirmAction = action
+        } else {
+            Task { await runAction(action) }
+        }
     }
 
     private func runAction(_ action: ModuleAction) async {
+        guard runningActionID == nil else { return }
         runningActionID = action.id
         actionFeedback = nil
         actionError = nil
@@ -522,12 +567,12 @@ private struct ModuleDetailSheet: View {
             if let updatedMd = result.detail_markdown, !updatedMd.isEmpty {
                 currentMarkdown = updatedMd
             }
+            let message = result.message ?? ""
             if result.ok {
-                actionFeedback = result.message ?? "Action completed."
-                Haptics.success()
+                actionFeedback = message.isEmpty ? "Action completed." : message
                 onActionCompleted(result)
             } else {
-                actionError = result.message ?? "Action failed."
+                actionError = message.isEmpty ? "Action failed." : message
                 Haptics.error()
             }
         } catch {
@@ -537,19 +582,21 @@ private struct ModuleDetailSheet: View {
     }
 }
 
-private func toneColor(_ tone: String?) -> Color {
+private extension ModuleAction {
+    var isDestructive: Bool { style == "destructive" || style == "danger" }
+}
+
+private func toneSignal(_ tone: String?) -> OpSignal? {
     switch (tone ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "mint", "green", "ok", "good", "success", "accent":
-        return OpTheme.mint
+        return .ready
     case "amber", "yellow", "warn", "warning":
-        return OpTheme.amber
+        return .pending
     case "crimson", "red", "error", "danger", "critical":
-        return OpTheme.crimson
-    case "cyan":
-        return .cyan
-    case "sky", "blue", "info":
-        return OpTheme.sky
+        return .blocked
+    case "cyan", "sky", "blue", "info":
+        return .active
     default:
-        return OpTheme.muted
+        return nil
     }
 }

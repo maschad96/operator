@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 9/255, green: 10/255, blue: 13/255, alpha: 1)
+        view.backgroundColor = UIColor(OpTheme.canvas)
 
         let root = ShareExtensionView(
             extensionContext: extensionContext,
@@ -16,6 +16,7 @@ final class ShareViewController: UIViewController {
         )
         let host = UIHostingController(rootView: root)
         addChild(host)
+        host.view.backgroundColor = view.backgroundColor
         host.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(host.view)
         NSLayoutConstraint.activate([
@@ -31,147 +32,283 @@ final class ShareViewController: UIViewController {
 struct ShareExtensionView: View {
     let extensionContext: NSExtensionContext?
     let onClose: () -> Void
+    private let hubConfigured = OperatorConfig.isConfigured
 
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var sharedURL: String?
     @State private var sharedText: String = ""
     @State private var imageBase64: String?
+    @State private var thumbnail: UIImage?
+    @State private var isLoading = true
     @State private var statusText: String?
     @State private var resultText: String?
     @State private var isBusy = false
     @State private var isError = false
 
+    private var hasContent: Bool {
+        sharedURL != nil || !sharedText.isEmpty || imageBase64 != nil
+    }
+
+    private var thumbnailSide: CGFloat { OpSpace.section * 2 }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("OP")
-                    .font(.system(size: 13, weight: .black, design: .monospaced))
-                    .foregroundStyle(OpTheme.canvas)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(OpTheme.mint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("Send to Operator")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(OpTheme.ink)
-                Spacer()
-                Button("Close", action: onClose)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(OpTheme.muted)
-            }
-
-            if let u = sharedURL {
-                Label(u, systemImage: "link")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(OpTheme.mint)
-                    .lineLimit(2)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 12)
-            } else if !sharedText.isEmpty {
-                Text(sharedText)
-                    .font(.system(size: 13))
-                    .foregroundStyle(OpTheme.ink)
-                    .lineLimit(3)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 12)
-            } else if imageBase64 != nil {
-                Label("Screenshot attached (read-only)", systemImage: "photo")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(OpTheme.mint)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opCard(radius: 12)
-            }
-
-            if let resultText {
+        VStack(spacing: 0) {
+            topRail.dynamicTypeSize(...DynamicTypeSize.accessibility2)
+            OpDivider()
+            ScrollViewReader { scroll in
                 ScrollView {
-                    Text(resultText)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(OpTheme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: OpSpace.lg) {
+                        preview
+                        if let statusText {
+                            outcome(statusText)
+                                .id("outcome")
+                        }
+                        if let resultText {
+                            Text(resultText)
+                                .font(OpFont.body)
+                                .foregroundStyle(OpTheme.ink)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            actions
+                        }
+                    }
+                    .padding(OpSpace.lg)
                 }
-                .padding(12)
-                .opCard(radius: 14)
-
-                HStack(spacing: 10) {
-                    Button {
-                        UIPasteboard.general.string = resultText
-                        statusText = "Copied!"
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(OpTheme.mint)
-                    .foregroundStyle(OpTheme.canvas)
-
-                    Button("Done", action: onClose)
-                        .buttonStyle(.bordered)
+                .onChange(of: statusText) { _, message in
+                    if message != nil { scroll.scrollTo("outcome") }
                 }
-            } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    actionTile(icon: "link", title: "Distill URL") {
-                        await runBrain(playbook: "distill_url", prompt: sharedText.isEmpty ? "Distill this link into executive signal and B2B SaaS takeaways." : sharedText)
-                    }
-                    actionTile(icon: "building.2.crop.circle", title: "Lead Dossier") {
-                        await runBrain(playbook: "lead_dossier", prompt: sharedText.isEmpty ? "Build a target dossier for this company." : sharedText)
-                    }
-                    actionTile(icon: "paperplane.fill", title: "Cold Reply") {
-                        await runBrain(playbook: "cold_reply", prompt: sharedText.isEmpty ? "Draft a crisp reply to this." : sharedText)
-                    }
-                    actionTile(icon: "tray.and.arrow.down", title: "Save Note") {
-                        await saveNote()
-                    }
-                    actionTile(icon: "viewfinder", title: "Audit Shot") {
-                        await runBrain(playbook: "audit_shot", prompt: sharedText.isEmpty ? "Audit this screenshot and give the top 3 fixes." : sharedText)
-                    }
-                    actionTile(icon: "terminal", title: "Run Agent") {
-                        await dispatchAgent()
-                    }
-                }
-                .disabled(isBusy)
             }
-
-            if isBusy {
-                HStack(spacing: 8) {
-                    ProgressView().tint(OpTheme.mint)
-                    Text(statusText ?? "Working on your Mac…")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(OpTheme.muted)
-                }
-            } else if let statusText {
-                Text(statusText)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isError ? OpTheme.crimson : OpTheme.mint)
+            if let resultText {
+                OpDivider()
+                resultControls(resultText)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
             }
-
-            Spacer(minLength: 0)
         }
-        .padding(16)
-        .background(OpTheme.canvas)
+        .background(OpTheme.canvas.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task {
             await loadItems()
+            isLoading = false
         }
     }
 
-    private func actionTile(icon: String, title: String, action: @escaping () async -> Void) -> some View {
-        Button {
-            Task { await action() }
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(OpTheme.mint)
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(OpTheme.ink)
+    private var topRail: some View {
+        HStack(spacing: OpSpace.md) {
+            if !typeSize.isAccessibilitySize {
+                Text("OP")
+                    .opTelemetry()
+                    .fontWeight(.bold)
+                    .foregroundStyle(OpTheme.canvas)
+                    .frame(width: OpSpace.section, height: OpSpace.section)
+                    .background(OpTheme.mint, in: RoundedRectangle(cornerRadius: OpRadius.badge, style: .continuous))
+                    .accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .opCard(radius: 14)
+            VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                Text(typeSize.isAccessibilitySize ? "Operator" : "Send to Operator")
+                    .font(OpFont.section)
+                    .foregroundStyle(OpTheme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(hubConfigured ? "Hub configured" : "Pair the hub in Operator")
+                    .font(OpFont.caption)
+                    .foregroundStyle(hubConfigured ? OpTheme.muted : OpSignal.pending.tint)
+            }
+            Spacer(minLength: 0)
+            Button(action: onClose) {
+                if statusText != nil && !isBusy && !isError && resultText == nil {
+                    Text("Done")
+                } else {
+                    Image(systemName: "xmark")
+                        .accessibilityLabel("Close")
+                }
+            }
+            .buttonStyle(OpGhostButtonStyle())
+            .layoutPriority(1)
         }
+        .padding(.leading, OpSpace.lg)
+        .padding(.trailing, OpSpace.sm)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
+    }
+
+    private var preview: some View {
+        OpPanel {
+            if isLoading {
+                HStack(spacing: OpSpace.md) {
+                    ProgressView().tint(OpSignal.active.tint)
+                    Text("Reading shared items…")
+                }
+                .opInsetRow()
+            } else if !hasContent {
+                Label("No preview available. Share a link, text, or an image.", systemImage: "square.and.arrow.up")
+                    .opInsetRow()
+            } else {
+                if let sharedURL {
+                    HStack(alignment: .firstTextBaseline, spacing: OpSpace.sm) {
+                        Image(systemName: "link")
+                            .foregroundStyle(OpSignal.active.tint)
+                            .accessibilityHidden(true)
+                        Text(sharedURL)
+                            .opTelemetry()
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                    .opInsetRow()
+                }
+                if !sharedText.isEmpty && sharedText != sharedURL {
+                    if sharedURL != nil { OpDivider(inset: OpSpace.lg) }
+                    Text(sharedText)
+                        .font(OpFont.body)
+                        .foregroundStyle(OpTheme.ink)
+                        .lineLimit(3)
+                        .opInsetRow()
+                }
+                if imageBase64 != nil {
+                    if sharedURL != nil || !sharedText.isEmpty { OpDivider(inset: OpSpace.lg) }
+                    imagePreview
+                }
+            }
+        }
+        .font(OpFont.label)
+        .foregroundStyle(OpTheme.inkSecondary)
+    }
+
+    private var imagePreview: some View {
+        HStack(spacing: OpSpace.md) {
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: thumbnailSide, height: thumbnailSide)
+                    .clipShape(RoundedRectangle(cornerRadius: OpRadius.badge, style: .continuous))
+                    .opCard(radius: OpRadius.badge, fill: OpTheme.canvasDeep)
+                    .accessibilityHidden(true)
+            } else {
+                OpIconBadge("photo")
+            }
+            VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                Text("Image attached").font(OpFont.label).foregroundStyle(OpTheme.ink)
+                Text("Read-only").font(OpFont.caption).foregroundStyle(OpTheme.muted)
+            }
+        }
+        .opInsetRow()
+    }
+
+    private var actions: some View {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
+            OpSectionHeader("Actions")
+            OpPanel {
+                actionRow(icon: "link", title: "Distill URL") {
+                    await runBrain(playbook: "distill_url", prompt: sharedText.isEmpty ? "Distill this link into executive signal and B2B SaaS takeaways." : sharedText)
+                }
+                actionDivider
+                actionRow(icon: "building.2.crop.circle", title: "Build lead dossier") {
+                    await runBrain(playbook: "lead_dossier", prompt: sharedText.isEmpty ? "Build a target dossier for this company." : sharedText)
+                }
+                actionDivider
+                actionRow(icon: "paperplane.fill", title: "Draft cold reply") {
+                    await runBrain(playbook: "cold_reply", prompt: sharedText.isEmpty ? "Draft a crisp reply to this." : sharedText)
+                }
+                actionDivider
+                actionRow(icon: "tray.and.arrow.down", title: "Save to vault") {
+                    await saveNote()
+                }
+                actionDivider
+                actionRow(icon: "viewfinder", title: "Audit screenshot") {
+                    await runBrain(playbook: "audit_shot", prompt: sharedText.isEmpty ? "Audit this screenshot and give the top 3 fixes." : sharedText)
+                }
+                actionDivider
+                actionRow(icon: "terminal", title: "Run agent", detail: "Plan only") {
+                    await dispatchAgent()
+                }
+            }
+            .disabled(isLoading || isBusy)
+        }
+    }
+
+    private var actionDivider: some View {
+        OpDivider(inset: OpSpace.lg + OpSpace.section + OpSpace.md)
+    }
+
+    private func actionRow(icon: String, title: String, detail: String? = nil,
+                           action: @escaping @MainActor () async -> Void) -> some View {
+        Button {
+            Task {
+                guard !isBusy else { return }
+                Haptics.tap()
+                await action()
+                if isError { Haptics.error() } else { Haptics.success() }
+            }
+        } label: {
+            HStack(spacing: OpSpace.md) {
+                OpIconBadge(icon)
+                VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                    Text(title).font(OpFont.label).foregroundStyle(OpTheme.ink)
+                    if let detail {
+                        Text(detail).font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: "arrow.right")
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
+                        .accessibilityHidden(true)
+                }
+            }
+            .opInsetRow(vertical: OpSpace.sm)
+        }
+        .buttonStyle(OpPressStyle())
+    }
+
+    private func outcome(_ message: String) -> some View {
+        let signal: OpSignal = isBusy ? .active : (isError ? .blocked : .ready)
+        return OpPanel(fill: signal.soft, stroke: signal.border, specular: false) {
+            HStack(alignment: .top, spacing: OpSpace.sm) {
+                if isBusy {
+                    ProgressView().controlSize(.small).tint(signal.tint)
+                } else {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(signal.tint)
+                        .accessibilityLabel(isError ? "Error" : "Success")
+                }
+                Text(message)
+                    .font(OpFont.label)
+                    .foregroundStyle(OpTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .opInsetRow()
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func resultControls(_ result: String) -> some View {
+        HStack(spacing: OpSpace.md) {
+            Button {
+                UIPasteboard.general.string = result
+                statusText = "Copied!"
+                Haptics.tap()
+            } label: {
+                Group {
+                    if typeSize.isAccessibilitySize {
+                        Text("Copy")
+                    } else {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(OpHairlineButtonStyle())
+
+            Button("Done", action: onClose)
+                .buttonStyle(OpPrimaryButtonStyle())
+        }
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.md)
+        .background(OpTheme.rail)
     }
 
     private func loadItems() async {
@@ -193,13 +330,19 @@ struct ShareExtensionView: View {
                     if let imgURL = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) as? URL,
                        let data = try? Data(contentsOf: imgURL),
                        let img = UIImage(data: data) {
-                        imageBase64 = compressImage(img)
+                        attachImage(img)
                     } else if let img = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) as? UIImage {
-                        imageBase64 = compressImage(img)
+                        attachImage(img)
                     }
                 }
             }
         }
+    }
+
+    private func attachImage(_ image: UIImage) {
+        imageBase64 = compressImage(image)
+        let side = thumbnailSide * displayScale
+        thumbnail = image.preparingThumbnail(of: CGSize(width: side, height: side))
     }
 
     private func compressImage(_ image: UIImage) -> String? {

@@ -4,6 +4,9 @@ struct ProjectExplorerSheet: View {
     @EnvironmentObject private var store: OperatorStore
     @Environment(\.dismiss) private var dismiss
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     @State private var query = ""
     @State private var expandedGroups: Set<String> = ["pinned", "dev"]
     @State private var showNewProject = false
@@ -37,233 +40,41 @@ struct ProjectExplorerSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 10) {
-                // Search + Scope Toggle
-                HStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(OpTheme.muted)
-                        TextField("Search projects, branches, stack…", text: $query)
-                            .font(.system(size: 14))
-                            .foregroundStyle(OpTheme.ink)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        if !query.isEmpty {
-                            Button {
-                                query = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(OpTheme.muted)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .opCard(radius: 13)
-
-                    Button {
-                        store.includeAllFolders.toggle()
-                        Task { await store.refreshProjects(forceRefresh: true) }
-                        Haptics.tap()
-                    } label: {
-                        Text(store.includeAllFolders ? "All Dirs" : "Projects")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(store.includeAllFolders ? OpTheme.canvas : OpTheme.ink)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 9)
-                            .background(store.includeAllFolders ? OpTheme.amber : OpTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(store.includeAllFolders ? OpTheme.amber : OpTheme.hairline, lineWidth: 1)
-                            )
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                // Tree Directory List
+            VStack(spacing: 0) {
+                searchRail
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        // Quick Scratch Option
-                        Button {
-                            store.selectWorkspace(path: "scratch", label: "scratch")
-                            store.mode = .agent
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "sparkles.rectangle.stack")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(OpTheme.sky)
-                                    .frame(width: 22)
-                                Text("scratch")
-                                    .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(OpTheme.ink)
-                                Text("temp workspace")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(OpTheme.muted)
-                                Spacer()
-                                if store.selectedWorkspace == "scratch" {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(OpTheme.mint)
-                                }
-                            }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 10)
-                            .opCard(radius: 14)
-                        }
+                    let groups = visibleGroups
+                    LazyVStack(spacing: OpSpace.md) {
+                        scratchRow
 
-                        if store.isLoadingProjects && visibleGroups.isEmpty {
-                            HStack {
-                                Spacer()
+                        if store.isLoadingProjects && groups.isEmpty {
+                            HStack(spacing: OpSpace.sm) {
                                 ProgressView().tint(OpTheme.mint)
                                 Text("Scanning Mac projects…")
-                                    .font(.system(size: 13, design: .monospaced))
+                                    .font(OpFont.caption)
                                     .foregroundStyle(OpTheme.muted)
-                                Spacer()
                             }
-                            .padding(.vertical, 30)
-                        }
-
-                        ForEach(visibleGroups) { group in
-                            let isExpanded = !trimmedQuery.isEmpty || expandedGroups.contains(group.id)
-                            VStack(alignment: .leading, spacing: 0) {
-                                // Collapsible Tree Group Header
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        if expandedGroups.contains(group.id) {
-                                            expandedGroups.remove(group.id)
-                                        } else {
-                                            expandedGroups.insert(group.id)
-                                        }
-                                    }
-                                    Haptics.tap()
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(OpTheme.muted)
-                                            .frame(width: 14)
-                                        Image(systemName: group.id == "pinned" ? "pin.fill" : (isExpanded ? "folder.fill" : "folder"))
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(group.id == "pinned" ? OpTheme.mint : (group.deprecated ? OpTheme.muted : OpTheme.amber))
-                                        Text(group.label)
-                                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(group.deprecated ? OpTheme.muted : OpTheme.ink)
-                                        if group.deprecated {
-                                            Text("LEGACY")
-                                                .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 2)
-                                                .background(OpTheme.elevated, in: Capsule())
-                                                .foregroundStyle(OpTheme.muted)
-                                        }
-                                        Spacer()
-                                        Text("\(group.count)")
-                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(OpTheme.muted)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(OpTheme.elevated, in: Capsule())
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 11)
-                                }
-
-                                // Nested Tree Children
-                                if isExpanded {
-                                    VStack(alignment: .leading, spacing: 0) {
-                                        ForEach(group.projects) { project in
-                                            let isSelected = store.selectedWorkspace == project.path || store.selectedWorkspace == project.name
-                                            Button {
-                                                store.selectWorkspace(path: project.path, label: project.name)
-                                                store.mode = .agent
-                                                dismiss()
-                                            } label: {
-                                                HStack(spacing: 10) {
-                                                    // Tree connector line
-                                                    Rectangle()
-                                                        .fill(OpTheme.hairline)
-                                                        .frame(width: 1)
-                                                        .padding(.leading, 18)
-                                                        .padding(.trailing, 2)
-
-                                                    Image(systemName: project.is_git ? "point.3.connected.trianglepath.dotted" : "doc.text.fill")
-                                                        .font(.system(size: 12, weight: .semibold))
-                                                        .foregroundStyle(project.is_git ? OpTheme.mint : OpTheme.muted)
-                                                        .frame(width: 16)
-
-                                                    VStack(alignment: .leading, spacing: 2) {
-                                                        HStack(spacing: 6) {
-                                                            Text(project.name)
-                                                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                                                .foregroundStyle(project.deprecated == true ? OpTheme.muted : OpTheme.ink)
-                                                                .lineLimit(1)
-                                                            if project.dirty > 0 {
-                                                                Text("\(project.dirty)")
-                                                                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                                                    .foregroundStyle(OpTheme.amber)
-                                                                    .padding(.horizontal, 5)
-                                                                    .padding(.vertical, 1)
-                                                                    .background(OpTheme.amber.opacity(0.15), in: Capsule())
-                                                            }
-                                                        }
-                                                        HStack(spacing: 5) {
-                                                            if project.is_git {
-                                                                Text(project.branch)
-                                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                                    .foregroundStyle(OpTheme.muted)
-                                                                    .lineLimit(1)
-                                                            }
-                                                            if let markers = project.markers, !markers.isEmpty {
-                                                                Text(markers.prefix(2).joined(separator: " · "))
-                                                                    .font(.system(size: 10, weight: .medium))
-                                                                    .foregroundStyle(OpTheme.sky.opacity(0.85))
-                                                                    .lineLimit(1)
-                                                            }
-                                                        }
-                                                    }
-                                                    Spacer()
-                                                    if isSelected {
-                                                        Image(systemName: "checkmark.circle.fill")
-                                                            .font(.system(size: 15))
-                                                            .foregroundStyle(OpTheme.mint)
-                                                    }
-                                                }
-                                                .padding(.trailing, 12)
-                                                .padding(.vertical, 8)
-                                                .background(isSelected ? OpTheme.mint.opacity(0.08) : Color.clear)
-                                            }
-                                            Divider().overlay(OpTheme.hairline).padding(.leading, 48)
-                                        }
-                                    }
-                                    .padding(.bottom, 4)
-                                }
-                            }
-                            .opCard(radius: 15)
-                        }
-
-                        if !trimmedQuery.isEmpty && visibleGroups.isEmpty {
-                            VStack(spacing: 10) {
+                            .padding(.vertical, OpSpace.section)
+                        } else if !trimmedQuery.isEmpty && groups.isEmpty {
+                            VStack(spacing: OpSpace.lg) {
                                 Text("No projects match \"\(query)\"")
-                                    .font(.system(size: 14))
+                                    .font(OpFont.body)
                                     .foregroundStyle(OpTheme.muted)
-                                Button {
+                                    .multilineTextAlignment(.center)
+                                OpPrimaryButton("Create \"\(query)\"", systemImage: "plus.circle.fill") {
                                     showNewProject = true
-                                } label: {
-                                    Label("Create \"\(query)\"", systemImage: "plus.circle.fill")
-                                        .font(.system(size: 13, weight: .bold))
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(OpTheme.mint)
-                                .foregroundStyle(OpTheme.canvas)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
+                            .padding(.vertical, OpSpace.xxl)
+                        }
+
+                        ForEach(groups) { group in
+                            groupPanel(group)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+                    .padding(OpSpace.lg)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.refreshProjects(forceRefresh: true)
                 }
@@ -274,30 +85,223 @@ struct ProjectExplorerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Done") { dismiss() }
+                        .buttonStyle(OpGhostButtonStyle())
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showNewProject = true
                     } label: {
                         Label("New", systemImage: "plus")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(OpTheme.mint)
                     }
+                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.mint))
+                    .accessibilityLabel("New project")
                 }
             }
             .sheet(isPresented: $showNewProject) {
                 NewProjectSheet(initialName: query) { created in
-                    store.selectWorkspace(path: created.project.path, label: created.project.name)
-                    store.mode = .agent
-                    dismiss()
+                    select(path: created.project.path, label: created.project.name)
                 }
                 .environmentObject(store)
+                .presentationBackground(OpTheme.canvas)
+                .presentationCornerRadius(OpRadius.sheet)
             }
             .task {
                 if store.projectGroups.isEmpty {
                     await store.refreshProjects()
                 }
             }
+        }
+    }
+
+    private var searchRail: some View {
+        // Keep the same field (and focus) as the query and clear button change.
+        let layout = typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: OpSpace.sm))
+            : AnyLayout(HStackLayout(spacing: OpSpace.sm))
+        return VStack(spacing: 0) {
+            layout {
+                HStack(spacing: OpSpace.sm) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(OpTheme.muted)
+                        .accessibilityHidden(true)
+                    TextField("Search projects", text: $query)
+                        .font(OpFont.body)
+                        .foregroundStyle(OpTheme.ink)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .frame(minHeight: OpSpace.hit)
+                        .accessibilityHint("Search by project, path, branch, commit or stack")
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(OpGhostButtonStyle())
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.leading, OpSpace.md)
+                .padding(.trailing, query.isEmpty ? OpSpace.md : 0)
+                .opCard(radius: OpRadius.control, fill: OpTheme.recessed)
+
+                Button {
+                    store.includeAllFolders.toggle()
+                    Haptics.selection()
+                    Task { await store.refreshProjects(forceRefresh: true) }
+                } label: {
+                    HStack(spacing: OpSpace.xs) {
+                        Image(systemName: store.includeAllFolders ? "folder.fill" : "folder")
+                            .accessibilityHidden(true)
+                        Text(store.includeAllFolders ? "All Dirs" : "Projects")
+                    }
+                    .font(OpFont.label)
+                    .foregroundStyle(store.includeAllFolders ? OpTheme.canvas : OpTheme.inkSecondary)
+                    .padding(.horizontal, OpSpace.md)
+                    .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                    .background(store.includeAllFolders ? OpTheme.amber : OpTheme.subtleFill,
+                                in: RoundedRectangle(cornerRadius: OpRadius.control, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(OpPressStyle())
+                .layoutPriority(1)
+                .accessibilityLabel("Include all directories")
+                .accessibilityValue(store.includeAllFolders ? "On" : "Off")
+                .accessibilityAddTraits(store.includeAllFolders ? .isSelected : [])
+            }
+            .padding(.horizontal, OpSpace.lg)
+            .padding(.vertical, OpSpace.sm)
+            OpDivider()
+        }
+        .background(OpTheme.rail)
+    }
+
+    private func select(path: String, label: String) {
+        store.selectWorkspace(path: path, label: label)
+        store.mode = .agent
+        dismiss()
+    }
+
+    private var scratchRow: some View {
+        let selected = store.selectedWorkspace == "scratch"
+        return OpPanel(specular: false) {
+            Button {
+                select(path: "scratch", label: "scratch")
+            } label: {
+                HStack(spacing: OpSpace.md) {
+                    OpIconBadge("sparkles.rectangle.stack", signal: .active)
+                    VStack(alignment: .leading, spacing: OpSpace.xxs) {
+                        Text("scratch").opTelemetry().foregroundStyle(OpTheme.ink)
+                        Text("Temp workspace").font(OpFont.caption).foregroundStyle(OpTheme.muted)
+                    }
+                    Spacer(minLength: 0)
+                    if selected { selectionCheck }
+                }
+                .opInsetRow()
+            }
+            .buttonStyle(OpPressStyle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+
+    private var selectionCheck: some View {
+        Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(OpTheme.mint)
+            .accessibilityHidden(true)
+    }
+
+    private func groupPanel(_ group: ProjectGroup) -> some View {
+        let expanded = !trimmedQuery.isEmpty || expandedGroups.contains(group.id)
+        let pinned = group.id == "pinned"
+        return OpPanel(specular: false) {
+            Button {
+                withAnimation(reduceMotion ? nil : OpMotion.transition) {
+                    if expandedGroups.contains(group.id) {
+                        expandedGroups.remove(group.id)
+                    } else {
+                        expandedGroups.insert(group.id)
+                    }
+                }
+                Haptics.tap()
+            } label: {
+                HStack(spacing: OpSpace.md) {
+                    OpIconBadge(pinned ? "pin.fill" : (expanded ? "folder.fill" : "folder"),
+                                signal: group.deprecated ? nil : (pinned ? .ready : .pending))
+                    OpSectionHeader(group.label) {
+                        HStack(spacing: OpSpace.sm) {
+                            if group.deprecated {
+                                Text("Legacy")
+                                    .padding(.horizontal, OpSpace.sm)
+                                    .padding(.vertical, OpSpace.xxs)
+                                    .background(OpTheme.subtleFill, in: Capsule())
+                            }
+                            Text("\(group.count)").opTabular()
+                        }
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
+                    }
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
+                        .accessibilityHidden(true)
+                }
+                .opInsetRow()
+            }
+            .buttonStyle(OpPressStyle())
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if expanded {
+                ForEach(group.projects) { project in
+                    OpDivider(inset: 60)
+                    projectRow(project)
+                }
+            }
+        }
+    }
+
+    private func projectRow(_ project: RepoInfo) -> some View {
+        let selected = store.selectedWorkspace == project.path || store.selectedWorkspace == project.name
+        return Button {
+            select(path: project.path, label: project.name)
+        } label: {
+            HStack(spacing: OpSpace.md) {
+                OpIconBadge(project.is_git ? "point.3.connected.trianglepath.dotted" : "doc.text")
+                VStack(alignment: .leading, spacing: OpSpace.xs) {
+                    projectLine {
+                        Text(project.name)
+                            .opTelemetry()
+                            .foregroundStyle(project.deprecated == true ? OpTheme.muted : OpTheme.ink)
+                        if project.dirty > 0 {
+                            Text("\(project.dirty) dirty")
+                                .font(OpFont.caption.weight(.semibold))
+                                .opTabular()
+                                .foregroundStyle(OpSignal.pending.tint)
+                        }
+                    }
+                    projectLine {
+                        if project.is_git && !project.branch.isEmpty {
+                            Text(project.branch).opTelemetry().foregroundStyle(OpTheme.muted)
+                        }
+                        if let markers = project.markers, !markers.isEmpty {
+                            Text(markers.prefix(2).joined(separator: " · "))
+                                .font(OpFont.caption)
+                                .foregroundStyle(OpTheme.sky)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if selected { selectionCheck }
+            }
+            .multilineTextAlignment(.leading)
+            .opInsetRow()
+            .background(selected ? OpSignal.ready.soft : Color.clear)
+        }
+        .buttonStyle(OpPressStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func projectLine<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: OpSpace.sm, content: content)
+            VStack(alignment: .leading, spacing: OpSpace.xxs, content: content)
         }
     }
 }
@@ -336,86 +340,84 @@ struct NewProjectSheet: View {
             Form {
                 Section {
                     TextField("my-new-saas", text: $projectName)
-                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .font(OpFont.body)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                        .frame(minHeight: OpSpace.hit)
+                        .accessibilityLabel("Project name")
 
-                    HStack {
-                        Text("Path")
-                            .foregroundStyle(OpTheme.muted)
-                        Spacer()
-                        Text("~/\(parentRoot)/\(previewSlug)")
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(OpTheme.mint)
+                    segments("Location", choices: store.parentRoots, selection: $parentRoot) {
+                        "~/\($0)"
                     }
-
-                    Picker("Location", selection: $parentRoot) {
-                        ForEach(store.parentRoots, id: \.self) { root in
-                            Text("~/\(root)").tag(root)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    OpKeyValueRow("Path", value: "~/\(parentRoot)/\(previewSlug)", signal: .ready)
+                        .listRowInsets(EdgeInsets())
                 } header: {
                     Text("Project Folder")
                 }
+                .listRowBackground(OpTheme.surface)
+                .listRowSeparatorTint(OpTheme.hairline)
 
                 Section {
                     Toggle("Create GitHub Repo", isOn: $createGitHub)
                         .tint(OpTheme.mint)
+                        .frame(minHeight: OpSpace.hit)
 
                     if createGitHub {
                         if !store.githubOwners.isEmpty {
-                            Picker("Account / Org", selection: $owner) {
-                                ForEach(store.githubOwners, id: \.self) { acct in
-                                    Text(acct).tag(acct)
-                                }
-                            }
-                            .pickerStyle(.segmented)
+                            segments("Account / Org", choices: store.githubOwners, selection: $owner) { $0 }
                         } else {
                             TextField("github-username-or-org", text: $owner)
-                                .font(.system(size: 14, design: .monospaced))
+                                .font(OpFont.body)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
+                                .frame(minHeight: OpSpace.hit)
+                                .accessibilityLabel("GitHub account or organization")
                         }
-
-                        Picker("Visibility", selection: $visibility) {
-                            Label("Private", systemImage: "lock.fill").tag("private")
-                            Label("Public", systemImage: "globe").tag("public")
+                        segments("Visibility", choices: ["private", "public"], selection: $visibility) {
+                            $0.capitalized
                         }
-                        .pickerStyle(.segmented)
-
-                        HStack {
-                            Text("Remote")
-                                .foregroundStyle(OpTheme.muted)
-                            Spacer()
-                            Text("github.com/\(owner.isEmpty ? "<owner>" : owner)/\(previewSlug)")
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(visibility == "private" ? OpTheme.mint : OpTheme.amber)
-                                .lineLimit(1)
-                        }
+                        OpKeyValueRow("Remote", value: "github.com/\(owner.isEmpty ? "<owner>" : owner)/\(previewSlug)",
+                                      signal: visibility == "private" ? .ready : .pending)
+                            .listRowInsets(EdgeInsets())
                     }
                 } header: {
                     Text("Git & GitHub")
                 } footer: {
-                    Text("Runs `git init -b main`, creates README + `.gitignore`, makes the initial commit, and pushes to GitHub if enabled.")
+                    Text("Runs `git init -b main`, creates a README and `.gitignore`, then makes the initial commit. Pushes to GitHub if enabled.")
+                        .font(OpFont.caption)
+                        .foregroundStyle(OpTheme.muted)
                 }
+                .listRowBackground(OpTheme.surface)
+                .listRowSeparatorTint(OpTheme.hairline)
 
                 Section {
                     TextField("Optional first instruction for \(store.selectedAgent.uppercased())…", text: $firstPrompt, axis: .vertical)
                         .lineLimit(2...5)
-                        .font(.system(size: 14))
+                        .font(OpFont.body)
+                        .frame(minHeight: OpSpace.hit)
                 } header: {
                     Text("Kickoff Task (Optional)")
                 }
+                .listRowBackground(OpTheme.surface)
+                .listRowSeparatorTint(OpTheme.hairline)
 
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.system(size: 13))
-                            .foregroundStyle(OpTheme.crimson)
+                Section {
+                    if let errorMessage {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(OpFont.label)
+                            .foregroundStyle(OpSignal.blocked.tint)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    OpPrimaryButton("Create Project", systemImage: "plus.circle.fill", isLoading: isCreating) {
+                        Task { await create() }
+                    }
+                    .disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                    .listRowInsets(EdgeInsets())
                 }
+                .listRowBackground(OpTheme.surface)
+                .listRowSeparatorTint(OpTheme.hairline)
             }
+            .foregroundStyle(OpTheme.ink)
             .scrollContentBackground(.hidden)
             .background(OpTheme.canvas)
             .navigationTitle("New Project")
@@ -423,20 +425,7 @@ struct NewProjectSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await create() }
-                    } label: {
-                        if isCreating {
-                            ProgressView().tint(OpTheme.mint)
-                        } else {
-                            Text("Create")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(OpTheme.mint)
-                        }
-                    }
-                    .disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                        .buttonStyle(OpGhostButtonStyle())
                 }
             }
             .onAppear {
@@ -444,6 +433,39 @@ struct NewProjectSheet: View {
                     owner = first
                 }
             }
+        }
+    }
+
+    // Give each segment its own full hit area and stack when the labels outgrow the row.
+    private func segments(_ title: String, choices: [String], selection: Binding<String>,
+                          label: @escaping (String) -> String) -> some View {
+        let options = ForEach(choices, id: \.self) { choice in
+            let selected = selection.wrappedValue == choice
+            Button {
+                guard !selected else { return }
+                selection.wrappedValue = choice
+                Haptics.selection()
+            } label: {
+                Text(label(choice))
+                    .font(OpFont.label)
+                    .foregroundStyle(selected ? OpTheme.ink : OpTheme.muted)
+                    .padding(.horizontal, OpSpace.sm)
+                    .frame(minWidth: OpSpace.hit, maxWidth: .infinity, minHeight: OpSpace.hit)
+                    .background(selected ? OpTheme.surfaceHover : Color.clear,
+                                in: RoundedRectangle(cornerRadius: OpRadius.badge, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(OpPressStyle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+        return VStack(alignment: .leading, spacing: OpSpace.sm) {
+            Text(title).font(OpFont.caption).foregroundStyle(OpTheme.muted)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: OpSpace.xxs) { options }
+                VStack(spacing: OpSpace.xxs) { options }
+            }
+            .padding(OpSpace.xxs)
+            .background(OpTheme.recessed, in: RoundedRectangle(cornerRadius: OpRadius.control, style: .continuous))
         }
     }
 

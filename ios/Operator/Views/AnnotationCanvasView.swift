@@ -19,6 +19,8 @@ public struct AnnotationCanvasView: View {
     @State private var isSubmitting = false
     @State private var errorMessage: String?
     @FocusState private var promptFocused: Bool
+    @FocusState private var focusedPinID: String?
+    @ScaledMetric(relativeTo: .body) private var noteHeight = OpSpace.hit
 
     public init(
         baseImage: UIImage,
@@ -43,18 +45,18 @@ public struct AnnotationCanvasView: View {
             VStack(spacing: 0) {
                 toolbarStrip
 
-                Divider().overlay(OpTheme.hairline)
+                OpDivider()
 
                 canvasStage
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black.opacity(0.92))
+                    .background(OpTheme.canvasDeep)
 
-                Divider().overlay(OpTheme.hairline)
+                OpDivider()
 
                 bottomComposer
             }
             .background(OpTheme.canvas)
-            .navigationTitle(title)
+            .navigationTitle(title == "Circle & Send Back" ? "Circle & send back" : title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
@@ -65,12 +67,13 @@ public struct AnnotationCanvasView: View {
                     .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 0) {
                         Button {
                             undoLast()
                         } label: {
                             Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(OpFont.label)
+                                .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                         }
                         .disabled(history.isEmpty || isSubmitting)
                         .accessibilityLabel("Undo")
@@ -79,7 +82,8 @@ public struct AnnotationCanvasView: View {
                             clearAll()
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(OpFont.label)
+                                .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
                         }
                         .disabled(!hasMarkings || isSubmitting)
                         .accessibilityLabel("Clear annotations")
@@ -92,57 +96,55 @@ public struct AnnotationCanvasView: View {
     // MARK: - Tool & Color Bar
 
     private var toolbarStrip: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2) {
-                toolPill(mode: .draw, label: "Draw", icon: "pencil.tip")
-                toolPill(mode: .pin, label: "Pin", icon: "mappin.and.ellipse")
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: OpSpace.sm) {
+                toolSelector
+                Spacer(minLength: 0)
+                swatches
             }
-            .padding(3)
-            .background(OpTheme.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
+            VStack(spacing: OpSpace.xs) {
+                toolSelector
+                swatches
+            }
+        }
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
+    }
 
-            Spacer()
-
-            HStack(spacing: 8) {
-                ForEach(StrokeColorOption.allCases) { option in
-                    Button {
-                        selectedColor = option
-                        Haptics.tap()
-                    } label: {
-                        Circle()
-                            .fill(option.swiftUIColor)
-                            .frame(width: 22, height: 22)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(.white, lineWidth: selectedColor == option ? 2.5 : 0)
-                            )
-                            .scaleEffect(selectedColor == option ? 1.12 : 1.0)
-                    }
-                    .accessibilityLabel(option.accessibilityName)
+    private var toolSelector: some View {
+        RunChoiceRail {
+            ForEach([AnnotationTool.draw, .pin], id: \.self) { mode in
+                RunChoice(title: mode == .draw ? "Draw" : "Pin", selected: tool == mode) {
+                    guard tool != mode else { return }
+                    tool = mode
+                    Haptics.selection()
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(OpTheme.canvas)
     }
 
-    private func toolPill(mode: AnnotationTool, label: String, icon: String) -> some View {
-        let active = tool == mode
-        return Button {
-            tool = mode
-            Haptics.tap()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .bold))
-                Text(label)
-                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+    private var swatches: some View {
+        HStack(spacing: 0) {
+            ForEach(StrokeColorOption.allCases) { option in
+                let selected = selectedColor == option
+                Button {
+                    guard !selected else { return }
+                    selectedColor = option
+                    Haptics.selection()
+                } label: {
+                    Circle()
+                        .fill(option.swiftUIColor)
+                        .frame(width: OpSpace.xxl, height: OpSpace.xxl)
+                        .padding(OpSpace.xs)
+                        .overlay(Circle().strokeBorder(selected ? OpTheme.ink : .clear, lineWidth: 2))
+                        .frame(width: OpSpace.hit, height: OpSpace.hit)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(OpPressStyle())
+                .accessibilityLabel(option.accessibilityName)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .foregroundStyle(active ? OpTheme.canvas : OpTheme.muted)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(active ? OpTheme.mint : Color.clear, in: Capsule())
         }
     }
 
@@ -159,22 +161,10 @@ public struct AnnotationCanvasView: View {
 
                     // Committed vector strokes
                     ForEach(strokes) { stroke in
-                        strokePath(points: stroke.points, size: fitted)
-                            .stroke(
-                                stroke.color.swiftUIColor,
-                                style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round)
-                            )
-                            .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+                        previewStroke(stroke.points, color: stroke.color, size: fitted)
                     }
-
-                    // Active in-flight stroke
                     if activeStrokePoints.count > 1 {
-                        strokePath(points: activeStrokePoints, size: fitted)
-                            .stroke(
-                                selectedColor.swiftUIColor,
-                                style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round)
-                            )
-                            .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+                        previewStroke(activeStrokePoints, color: selectedColor, size: fitted)
                     }
 
                     // Numbered pins
@@ -186,30 +176,26 @@ public struct AnnotationCanvasView: View {
                             selectedPinID = pin.id
                             Haptics.tap()
                         } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(selectedColor.swiftUIColor)
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(.white, lineWidth: isSelected ? 3 : 2)
-                                    )
-                                    .shadow(color: .black.opacity(0.55), radius: 4, x: 0, y: 2)
-                                Text(pin.label ?? "\(idx + 1)")
-                                    .font(.system(size: 12, weight: .black, design: .monospaced))
-                                    .foregroundStyle(.white)
-                            }
-                            .scaleEffect(isSelected ? 1.15 : 1.0)
+                            Text(pin.label ?? "\(idx + 1)")
+                                .font(OpFont.caption.bold()).opTabular()
+                                .foregroundStyle(OpTheme.canvas)
+                                .frame(width: 30, height: 30)
+                                .background(selectedColor.swiftUIColor, in: Circle())
+                                .overlay(Circle().stroke(OpTheme.canvas, lineWidth: 2.5))
+                                .padding(OpSpace.xs)
+                                .overlay(Circle().stroke(isSelected ? OpTheme.ink : .clear, lineWidth: 2))
+                                .frame(width: OpSpace.hit, height: OpSpace.hit)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(OpPressStyle())
+                        .accessibilityLabel("Pin \(idx + 1)")
+                        .accessibilityValue(pin.note ?? "")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .position(x: px, y: py)
                     }
                 }
                 .frame(width: fitted.width, height: fitted.height)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(OpTheme.hairline, lineWidth: 1)
-                )
+                .clipped()
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -241,81 +227,77 @@ public struct AnnotationCanvasView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
-        .padding(10)
+        .padding(OpSpace.sm)
+    }
+
+    private func previewStroke(_ points: [CGPoint], color: StrokeColorOption, size: CGSize) -> some View {
+        let path = strokePath(points: points, size: size)
+        return ZStack {
+            path.stroke(Color.black.opacity(0.45), style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round))
+            path.stroke(color.swiftUIColor, style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round))
+        }
+        .accessibilityHidden(true)
     }
 
     // MARK: - Pin Notes & Prompt Composer
 
     private var bottomComposer: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: OpSpace.sm) {
             if !pins.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(pins.enumerated()), id: \.element.id) { idx, pin in
-                            pinNoteChip(index: idx, pin: pin)
+                OpPanel(specular: false) {
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                ForEach(Array(pins.enumerated()), id: \.element.id) { idx, pin in
+                                    if idx > 0 { OpDivider(inset: OpSpace.lg) }
+                                    pinNoteRow(index: idx, pin: pin).id(pin.id)
+                                }
+                            }
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(height: max(OpSpace.hit, noteHeight) * CGFloat(min(2, pins.count)))
+                        .onChange(of: selectedPinID) { _, id in
+                            if let id { reader.scrollTo(id, anchor: .center) }
+                        }
+                        .onChange(of: focusedPinID) { _, id in
+                            if let id { selectedPinID = id }
                         }
                     }
-                    .padding(.horizontal, 14)
                 }
             } else {
-                Text(tool == .draw
-                     ? "Draw circles or arrows directly on the preview, or switch to Pin to drop numbered notes."
-                     : "Tap anywhere on the preview to drop a numbered pin.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(OpTheme.muted)
-                .padding(.horizontal, 14)
+                Text(tool == .draw ? "Draw on the image or choose Pin to add a note." : "Tap the image to place a numbered pin.")
+                    .font(OpFont.caption).foregroundStyle(OpTheme.muted)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(OpTheme.crimson)
-                    .padding(.horizontal, 14)
+                Text(errorMessage).font(OpFont.caption).foregroundStyle(OpTheme.crimson)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: OpSpace.sm) {
                 TextField("What should the agent fix?", text: $promptText, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($promptFocused)
-                    .font(.system(size: 14.5))
+                    .font(OpFont.body)
                     .foregroundStyle(OpTheme.ink)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(OpTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(OpTheme.hairline, lineWidth: 1)
-                    )
+                    .padding(.horizontal, OpSpace.md)
+                    .padding(.vertical, OpSpace.sm)
+                    .frame(minHeight: 48)
+                    .background(OpTheme.recessed, in: RoundedRectangle(cornerRadius: OpRadius.control))
 
-                Button {
+                OpPrimaryButton("Send", systemImage: "paperplane.fill", isLoading: isSubmitting) {
                     Task { await submitAnnotatedImage() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isSubmitting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(OpTheme.canvas)
-                        } else {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        Text("Send Back to Agent")
-                            .font(.system(size: 13, weight: .bold))
-                    }
-                    .foregroundStyle(canSubmit ? OpTheme.canvas : OpTheme.muted)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(canSubmit ? OpTheme.mint : OpTheme.elevated, in: Capsule())
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Send back to agent")
                 .disabled(!canSubmit)
             }
-            .padding(.horizontal, 14)
         }
-        .padding(.vertical, 10)
-        .background(OpTheme.canvas)
+        .padding(.horizontal, OpSpace.lg)
+        .padding(.vertical, OpSpace.sm)
+        .background(OpTheme.rail)
     }
 
-    private func pinNoteChip(index: Int, pin: AnnotationPin) -> some View {
+    private func pinNoteRow(index: Int, pin: AnnotationPin) -> some View {
         let isSelected = selectedPinID == pin.id
         let noteBinding = Binding<String>(
             get: { pins.indices.contains(index) ? (pins[index].note ?? "") : "" },
@@ -332,34 +314,36 @@ public struct AnnotationCanvasView: View {
             }
         )
 
-        return HStack(spacing: 6) {
-            Text("#\(pin.label ?? "\(index + 1)")")
-                .font(.system(size: 11, weight: .black, design: .monospaced))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(selectedColor.swiftUIColor, in: Capsule())
-
-            TextField("Note for #\(index + 1)…", text: noteBinding)
-                .font(.system(size: 12.5))
-                .foregroundStyle(OpTheme.ink)
-                .frame(width: 150)
-
+        return HStack(spacing: OpSpace.xs) {
             Button {
+                selectedPinID = pin.id
+                focusedPinID = pin.id
+            } label: {
+                Text("#\(pin.label ?? "\(index + 1)")")
+                    .opTelemetry().foregroundStyle(selectedColor.swiftUIColor)
+                    .frame(minWidth: OpSpace.hit, minHeight: OpSpace.hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(OpPressStyle())
+            .accessibilityLabel("Edit pin \(index + 1)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+            TextField("Note for pin \(index + 1)", text: noteBinding)
+                .focused($focusedPinID, equals: pin.id)
+                .font(OpFont.body).foregroundStyle(OpTheme.ink)
+                .frame(minHeight: OpSpace.hit)
+
+            Button(role: .destructive) {
                 removePin(id: pin.id)
             } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundStyle(OpTheme.muted)
+                Image(systemName: "trash")
             }
+            .buttonStyle(OpGhostButtonStyle(tint: OpTheme.crimson))
+            .accessibilityLabel("Delete pin \(index + 1)")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(OpTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isSelected ? OpTheme.mint : OpTheme.hairline, lineWidth: 1)
-        )
+        .frame(minHeight: max(OpSpace.hit, noteHeight))
+        .padding(.horizontal, OpSpace.xs)
+        .background(isSelected ? OpTheme.subtleFill : .clear)
     }
 
     // MARK: - Actions & Geometry
@@ -444,6 +428,7 @@ public struct AnnotationCanvasView: View {
 
     private func submitAnnotatedImage() async {
         promptFocused = false
+        focusedPinID = nil
         errorMessage = nil
         isSubmitting = true
         defer { isSubmitting = false }
@@ -481,7 +466,7 @@ public struct AnnotationCanvasView: View {
         format.opaque = true
 
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        let composited = renderer.image { ctx in
+        let composited = renderer.image { _ in
             let rect = CGRect(origin: .zero, size: targetSize)
             baseImage.draw(in: rect)
 
@@ -512,7 +497,6 @@ public struct AnnotationCanvasView: View {
             }
 
             let radius = max(15.0, min(28.0, targetSize.width * 0.022))
-            let cg = ctx.cgContext
             for (idx, pin) in pins.enumerated() {
                 let center = CGPoint(
                     x: CGFloat(pin.x) * targetSize.width,
@@ -525,13 +509,10 @@ public struct AnnotationCanvasView: View {
                     height: radius * 2
                 )
 
-                cg.saveGState()
-                cg.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: UIColor.black.withAlphaComponent(0.55).cgColor)
                 selectedColor.uiColor.setFill()
                 UIBezierPath(ovalIn: badgeRect).fill()
-                cg.restoreGState()
 
-                UIColor.white.setStroke()
+                UIColor(OpTheme.canvas).setStroke()
                 let ring = UIBezierPath(ovalIn: badgeRect)
                 ring.lineWidth = max(2.5, radius * 0.16)
                 ring.stroke()
@@ -539,7 +520,7 @@ public struct AnnotationCanvasView: View {
                 let label = pin.label ?? "\(idx + 1)"
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.monospacedSystemFont(ofSize: radius * 1.05, weight: .black),
-                    .foregroundColor: UIColor.white
+                    .foregroundColor: UIColor(OpTheme.canvas)
                 ]
                 let textSize = label.size(withAttributes: attrs)
                 let textRect = CGRect(
@@ -592,14 +573,7 @@ private enum StrokeColorOption: String, CaseIterable, Identifiable {
         }
     }
 
-    var uiColor: UIColor {
-        switch self {
-        case .crimson: return UIColor(red: 1.0, green: 92/255, blue: 108/255, alpha: 1)
-        case .amber: return UIColor(red: 245/255, green: 176/255, blue: 65/255, alpha: 1)
-        case .mint: return UIColor(red: 54/255, green: 229/255, blue: 167/255, alpha: 1)
-        case .sky: return UIColor(red: 96/255, green: 181/255, blue: 255/255, alpha: 1)
-        }
-    }
+    var uiColor: UIColor { UIColor(swiftUIColor) }
 }
 
 private struct AnnotationStroke: Identifiable {

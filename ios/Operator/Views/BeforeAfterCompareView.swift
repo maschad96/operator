@@ -13,6 +13,7 @@ public struct BeforeAfterCompareView: View {
     @State private var afterImage: UIImage?
     @State private var isLoading = false
     @State private var loadError: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var splitRatio: CGFloat = 0.5
 
     public init(
@@ -48,34 +49,33 @@ public struct BeforeAfterCompareView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: OpSpace.md) {
             ZStack {
                 if let before = beforeImage, let after = afterImage {
                     compareStage(before: before, after: after)
                 } else if isLoading {
-                    VStack(spacing: 10) {
+                    VStack(spacing: OpSpace.sm) {
                         ProgressView().tint(OpTheme.mint)
-                        Text("Loading Before / After comparison…")
-                            .font(.system(size: 12, design: .monospaced))
+                        Text("Loading comparison…")
+                            .font(OpFont.caption)
                             .foregroundStyle(OpTheme.muted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let loadError {
-                    VStack(spacing: 10) {
+                    VStack(spacing: OpSpace.sm) {
                         Image(systemName: "photo.badge.exclamationmark")
-                            .font(.system(size: 28))
+                            .font(OpFont.display).accessibilityHidden(true)
                             .foregroundStyle(OpTheme.amber)
                         Text(loadError)
-                            .font(.system(size: 12.5))
+                            .font(OpFont.body)
                             .foregroundStyle(OpTheme.muted)
                             .multilineTextAlignment(.center)
                         Button("Retry") {
                             Task { await loadImagesIfNeeded(force: true) }
                         }
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(OpTheme.mint)
+                        .buttonStyle(OpHairlineButtonStyle(tint: OpTheme.mint))
                     }
-                    .padding(20)
+                    .padding(OpSpace.xl)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ProgressView().tint(OpTheme.mint)
@@ -86,8 +86,8 @@ public struct BeforeAfterCompareView: View {
 
             quickToggleBar
         }
-        .padding(14)
-        .background(OpTheme.canvas)
+        .padding(OpSpace.lg)
+        .background(OpTheme.canvasDeep)
         .task {
             await loadImagesIfNeeded(force: false)
         }
@@ -109,48 +109,32 @@ public struct BeforeAfterCompareView: View {
                         .frame(width: fitted.width, height: fitted.height)
                         .clipShape(HorizontalSplitClip(ratio: splitRatio))
 
-                    // Corner labels
-                    HStack {
-                        if splitRatio >= 0.08 {
-                            labelBadge(beforeLabel, tint: OpTheme.amber)
-                        }
-                        Spacer()
-                        if splitRatio <= 0.92 {
-                            labelBadge(afterLabel, tint: OpTheme.mint)
-                        }
-                    }
-                    .padding(10)
-
-                    // Crisp glowing divider line
                     Rectangle()
-                        .fill(Color.white)
-                        .frame(width: 2.5, height: fitted.height)
-                        .shadow(color: OpTheme.mint.opacity(0.85), radius: 6, x: 0, y: 0)
+                        .fill(OpTheme.canvasDeep)
+                        .frame(width: 4, height: fitted.height)
+                        .overlay(Rectangle().fill(OpTheme.ink).frame(width: 2))
                         .position(x: dividerX, y: fitted.height / 2)
 
-                    // Draggable thumb handle
-                    ZStack {
-                        Circle()
-                            .fill(OpTheme.canvas.opacity(0.92))
-                            .frame(width: 38, height: 38)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(OpTheme.mint, lineWidth: 2)
-                            )
-                            .shadow(color: OpTheme.mint.opacity(0.45), radius: 8, x: 0, y: 0)
-
-                        Image(systemName: "arrow.left.and.right")
-                            .font(.system(size: 13, weight: .black))
-                            .foregroundStyle(OpTheme.mint)
+                    // Draw captions above the seam so they remain readable near the ends.
+                    HStack {
+                        if splitRatio >= 0.08 { labelBadge(beforeLabel) }
+                        Spacer(minLength: 0)
+                        if splitRatio <= 0.92 { labelBadge(afterLabel) }
                     }
-                    .position(x: dividerX, y: fitted.height / 2)
+                    .padding(OpSpace.sm)
+
+                    let half = min(OpSpace.hit / 2, fitted.width / 2)
+                    Image(systemName: "chevron.left.chevron.right")
+                        .font(OpFont.label)
+                        .foregroundStyle(OpTheme.ink)
+                        .frame(width: 36, height: 36)
+                        .background(OpTheme.rail, in: Circle())
+                        .overlay(Circle().strokeBorder(OpTheme.ink, lineWidth: 2))
+                        .frame(width: OpSpace.hit, height: OpSpace.hit)
+                        .position(x: max(half, min(fitted.width - half, dividerX)), y: fitted.height / 2)
                 }
                 .frame(width: fitted.width, height: fitted.height)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(OpTheme.hairline, lineWidth: 1)
-                )
+                .clipped()
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -159,46 +143,44 @@ public struct BeforeAfterCompareView: View {
                             splitRatio = min(1.0, max(0.0, value.location.x / fitted.width))
                         }
                 )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Comparison split")
+                .accessibilityValue("\(beforeLabel) \(Int((splitRatio * 100).rounded()))%, \(afterLabel) \(Int(((1 - splitRatio) * 100).rounded()))%")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: splitRatio = min(1, splitRatio + 0.1)
+                    case .decrement: splitRatio = max(0, splitRatio - 0.1)
+                    @unknown default: break
+                    }
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
-    private func labelBadge(_ text: String, tint: Color) -> some View {
-        Text(text.uppercased())
-            .font(.system(size: 10, weight: .black, design: .monospaced))
-            .foregroundStyle(OpTheme.canvas)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.94), in: Capsule())
-            .shadow(color: .black.opacity(0.4), radius: 3, x: 0, y: 1)
+    private func labelBadge(_ text: String) -> some View {
+        Text(text)
+            .font(OpFont.label)
+            .foregroundStyle(OpTheme.ink)
+            .padding(.horizontal, OpSpace.sm)
+            .padding(.vertical, OpSpace.xs)
+            .background(OpTheme.canvasDeep.opacity(0.82), in: RoundedRectangle(cornerRadius: OpRadius.badge))
     }
 
     private var quickToggleBar: some View {
-        HStack(spacing: 8) {
-            quickButton(title: beforeLabel, targetRatio: 1.0, tint: OpTheme.amber)
-            quickButton(title: "50-50", targetRatio: 0.5, tint: OpTheme.sky)
-            quickButton(title: afterLabel, targetRatio: 0.0, tint: OpTheme.mint)
+        RunChoiceRail {
+            quickButton(title: beforeLabel, targetRatio: 1)
+            quickButton(title: "50–50", targetRatio: 0.5)
+            quickButton(title: afterLabel, targetRatio: 0)
         }
-        .padding(4)
-        .background(OpTheme.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(OpTheme.hairline, lineWidth: 1))
     }
 
-    private func quickButton(title: String, targetRatio: CGFloat, tint: Color) -> some View {
-        let isActive = abs(splitRatio - targetRatio) < 0.03
-        return Button {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+    private func quickButton(title: String, targetRatio: CGFloat) -> some View {
+        RunChoice(title: title, selected: abs(splitRatio - targetRatio) < 0.03) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85)) {
                 splitRatio = targetRatio
             }
-            Haptics.tap()
-        } label: {
-            Text(title)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(isActive ? OpTheme.canvas : OpTheme.ink)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(isActive ? tint : Color.clear, in: Capsule())
+            Haptics.selection()
         }
     }
 

@@ -24,7 +24,7 @@ public struct QRScannerView: View {
 
     public var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            OpTheme.canvasDeep.ignoresSafeArea()
 
             if authorizationStatus == .authorized && !cameraUnavailable {
                 QRCameraPreviewRepresentable(
@@ -49,116 +49,116 @@ public struct QRScannerView: View {
     // MARK: - Reticle & Controls Overlay
 
     private var scannerOverlay: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button {
-                    close()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(.black.opacity(0.55), in: Circle())
+        GeometryReader { bounds in
+            VStack(spacing: OpSpace.md) {
+                HStack {
+                    Button(action: close) {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(OpGhostButtonStyle(tint: OpTheme.ink))
+                    .opCard(radius: OpRadius.control, fill: OpTheme.canvasDeep.opacity(0.76))
+                    .accessibilityLabel("Close scanner")
+
+                    Spacer(minLength: OpSpace.sm)
+
+                    Button {
+                        torchOn.toggle()
+                        Haptics.tap()
+                    } label: {
+                        Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                    }
+                    .buttonStyle(OpGhostButtonStyle(tint: torchOn ? OpTheme.amber : OpTheme.ink))
+                    .opCard(radius: OpRadius.control, fill: OpTheme.canvasDeep.opacity(0.76))
+                    .accessibilityLabel("Flashlight")
+                    .accessibilityValue(torchOn ? "On" : "Off")
                 }
 
-                Spacer()
-
-                Button {
-                    torchOn.toggle()
-                    Haptics.tap()
-                } label: {
-                    Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(torchOn ? OpTheme.amber : .white)
-                        .frame(width: 40, height: 40)
-                        .background(.black.opacity(0.55), in: Circle())
+                // Size the target to the space left by the safe-area controls and instructions.
+                GeometryReader { stage in
+                    let side = min(240, stage.size.width, stage.size.height)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: OpRadius.sheet, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                        ReticleCorners()
+                            .stroke(OpTheme.mint, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                    }
+                    .frame(width: side, height: side)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
 
-            Spacer()
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                    .frame(width: 240, height: 240)
-
-                ReticleCorners()
-                    .stroke(OpTheme.mint, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-                    .frame(width: 240, height: 240)
-            }
-
-            Spacer()
-
-            VStack(spacing: 10) {
-                if let invalidBanner {
-                    Text(invalidBanner)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(OpTheme.amber)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.black.opacity(0.75), in: Capsule())
+                ViewThatFits(in: .vertical) {
+                    instructions
+                    ScrollView { instructions }
                 }
-
-                Text("Point at the `operator up` QR code on your Mac")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.black.opacity(0.6), in: Capsule())
+                .frame(maxHeight: bounds.size.height * 0.4)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             }
-            .padding(.bottom, 34)
+            .padding(.horizontal, OpSpace.lg)
+            .padding(.vertical, OpSpace.sm)
         }
+    }
+
+    private var instructions: some View {
+        VStack(spacing: OpSpace.sm) {
+            if let invalidBanner {
+                Label(invalidBanner, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(OpSignal.blocked.tint)
+                    .padding(.horizontal, OpSpace.lg)
+                    .padding(.vertical, OpSpace.md)
+                    .opCard(radius: OpRadius.panel, stroke: OpSignal.blocked.border, fill: OpTheme.canvasDeep)
+            }
+            Text("Point at the `operator up` QR code on your Mac")
+                .foregroundStyle(OpTheme.ink)
+                .padding(.horizontal, OpSpace.lg)
+                .padding(.vertical, OpSpace.md)
+                .opCard(radius: OpRadius.panel, fill: OpTheme.canvasDeep.opacity(0.78))
+        }
+        .font(OpFont.label)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Permission / Hardware Fallback
 
     private var fallbackView: some View {
-        VStack(spacing: 18) {
-            Image(systemName: cameraUnavailable ? "video.slash.fill" : "camera.badge.ellipsis")
-                .font(.system(size: 42))
-                .foregroundStyle(OpTheme.amber)
+        ScrollView {
+            VStack(spacing: OpSpace.lg) {
+                OpIconBadge(cameraUnavailable ? "video.slash.fill" : "camera.badge.ellipsis", signal: .pending)
+                    .scaleEffect(2)
+                    .padding(OpSpace.lg)
+                Text(cameraUnavailable ? "Camera Unavailable" : "Camera Access Required")
+                    .font(OpFont.display)
+                    .foregroundStyle(OpTheme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(cameraUnavailable
+                     ? "No rear camera is available on this device. Enter your Hub URL and bearer token manually instead."
+                     : "Allow camera access in Settings so Operator can scan your Mac Hub pairing QR code.")
+                    .font(OpFont.body)
+                    .foregroundStyle(OpTheme.muted)
 
-            Text(cameraUnavailable ? "Camera Unavailable" : "Camera Access Required")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(OpTheme.ink)
-
-            Text(cameraUnavailable
-                 ? "No rear camera is available on this device. Enter your Hub URL and bearer token manually instead."
-                 : "Allow camera access in Settings so Operator can scan your Mac Hub pairing QR code.")
-                .font(.system(size: 14))
-                .foregroundStyle(OpTheme.muted)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-
-            VStack(spacing: 10) {
-                if !cameraUnavailable && (authorizationStatus == .denied || authorizationStatus == .restricted) {
-                    Button {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
+                VStack(spacing: OpSpace.sm) {
+                    if !cameraUnavailable && (authorizationStatus == .denied || authorizationStatus == .restricted) {
+                        OpPrimaryButton("Open Settings", systemImage: "gear") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
                         }
-                    } label: {
-                        Text("Open Settings")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(OpTheme.canvas)
-                            .frame(maxWidth: 240)
-                            .padding(.vertical, 12)
-                            .background(OpTheme.mint, in: Capsule())
                     }
-                }
 
-                Button("Cancel") {
-                    close()
+                    Button("Cancel", action: close)
+                        .buttonStyle(OpGhostButtonStyle())
                 }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(OpTheme.ink)
-                .padding(.vertical, 8)
+                .frame(maxWidth: 280)
             }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(OpSpace.xxl)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .defaultScrollAnchor(.center, for: .alignment)
         .background(OpTheme.canvas)
     }
 
