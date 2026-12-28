@@ -72,6 +72,9 @@ final class OperatorStore: ObservableObject {
     @Published var isStreaming = false
     @Published var streamingStatus: String?
     private var activeStreamTask: Task<Void, Never>?
+    private var pendingBrainDelta = ""
+    private var brainFlushTask: Task<Void, Never>?
+    private var streamingAssistantID: UUID?
 
     // Runs & Threads
     @Published var runs: [AgentRun] = []
@@ -440,10 +443,26 @@ final class OperatorStore: ObservableObject {
     }
 
     func stopStreaming() {
+        flushPendingBrainDelta()
         activeStreamTask?.cancel()
         activeStreamTask = nil
         isStreaming = false
         streamingStatus = nil
+    }
+
+    private func flushPendingBrainDelta() {
+        brainFlushTask?.cancel()
+        brainFlushTask = nil
+        guard !pendingBrainDelta.isEmpty, let assistantID = streamingAssistantID else {
+            pendingBrainDelta = ""
+            return
+        }
+        let chunk = pendingBrainDelta
+        pendingBrainDelta = ""
+        if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+            messages[idx].content += chunk
+            streamingStatus = nil
+        }
     }
 
     func extractInlineURL(from text: String) -> String? {
@@ -489,6 +508,10 @@ final class OperatorStore: ObservableObject {
         streamingStatus = hadImage ? "Routing vision model…" : "Thinking on your Mac…"
 
         activeStreamTask?.cancel()
+        pendingBrainDelta = ""
+        brainFlushTask?.cancel()
+        brainFlushTask = nil
+        streamingAssistantID = assistantID
         activeStreamTask = Task {
             do {
                 try await client.streamBrain(
@@ -526,12 +549,17 @@ final class OperatorStore: ObservableObject {
                                 self.streamingStatus = fb
                             }
                         case "delta":
-                            if let chunk = data["text"] as? String,
-                               let idx = self.messages.firstIndex(where: { $0.id == assistantID }) {
-                                self.messages[idx].content += chunk
-                                self.streamingStatus = nil
+                            if let chunk = data["text"] as? String, !chunk.isEmpty {
+                                self.pendingBrainDelta += chunk
+                                if self.brainFlushTask == nil {
+                                    self.brainFlushTask = Task { @MainActor [weak self] in
+                                        try? await Task.sleep(for: .milliseconds(65))
+                                        self?.flushPendingBrainDelta()
+                                    }
+                                }
                             }
                         case "done":
+                            self.flushPendingBrainDelta()
                             if let final = data["text"] as? String, !final.isEmpty,
                                let idx = self.messages.firstIndex(where: { $0.id == assistantID }),
                                self.messages[idx].content.isEmpty {
@@ -542,6 +570,7 @@ final class OperatorStore: ObservableObject {
                             Haptics.success()
                             Task { await self.refreshRunsAndThreads() }
                         case "error":
+                            self.flushPendingBrainDelta()
                             let msg = (data["message"] as? String) ?? "Stream error"
                             if let idx = self.messages.firstIndex(where: { $0.id == assistantID }), self.messages[idx].content.isEmpty {
                                 self.messages[idx].content = "Error: \(msg)"
@@ -554,11 +583,13 @@ final class OperatorStore: ObservableObject {
                         }
                     }
                 }
+                flushPendingBrainDelta()
                 if isStreaming {
                     isStreaming = false
                     streamingStatus = nil
                 }
             } catch {
+                flushPendingBrainDelta()
                 isStreaming = false
                 streamingStatus = nil
                 if let idx = messages.firstIndex(where: { $0.id == assistantID }), messages[idx].content.isEmpty {

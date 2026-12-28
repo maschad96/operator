@@ -351,9 +351,30 @@ public struct RunArtifact: Codable, Identifiable, Hashable, Sendable {
     public let path: String
     public let size_bytes: Int
     public let ext: String
+    public let kind: String?
     public let has_before: Bool?
     public let before_run_id: String?
     public let before_index: Int?
+
+    public var isVideo: Bool {
+        kind == "video" || ["mp4", "mov", "m4v", "webm"].contains(ext.lowercased())
+    }
+
+    public var isGIF: Bool {
+        kind == "gif" || ext.lowercased() == "gif"
+    }
+
+    public var isPlayableMedia: Bool { isVideo || isGIF }
+
+    public var formattedSize: String {
+        if size_bytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(size_bytes) / 1_048_576.0)
+        }
+        if size_bytes >= 1024 {
+            return "\(size_bytes / 1024) KB"
+        }
+        return "\(size_bytes) B"
+    }
 }
 
 private extension KeyedDecodingContainer {

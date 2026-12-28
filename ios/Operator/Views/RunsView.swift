@@ -1,3 +1,5 @@
+import AVKit
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -2333,10 +2335,24 @@ private struct ArtifactStripView: View {
         var right: Bool
     }
 
+    private var stripLabel: String {
+        let videos = artifacts.filter(\.isVideo).count
+        let gifs = artifacts.filter(\.isGIF).count
+        let images = artifacts.count - videos - gifs
+        var parts: [String] = []
+        if videos > 0 { parts.append("\(videos) video\(videos == 1 ? "" : "s")") }
+        if gifs > 0 { parts.append("\(gifs) GIF\(gifs == 1 ? "" : "s")") }
+        if images > 0 { parts.append("\(images) screenshot\(images == 1 ? "" : "s")") }
+        let summary = parts.isEmpty ? "\(artifacts.count) asset\(artifacts.count == 1 ? "" : "s")" : parts.joined(separator: " · ")
+        let action = (videos > 0 || gifs > 0) ? "Tap to preview" : "Tap to zoom"
+        return "\(summary) · \(action)"
+    }
+
     var body: some View {
         let hasAnyBefore = artifacts.contains { $0.has_before == true }
+        let hasAnyBadgeRow = hasAnyBefore || artifacts.contains { $0.isPlayableMedia }
         VStack(alignment: .leading, spacing: OpSpace.sm) {
-            Label("\(artifacts.count) screenshot\(artifacts.count == 1 ? "" : "s") · Tap to zoom", systemImage: "photo.stack")
+            Label(stripLabel, systemImage: artifacts.contains(where: \.isVideo) ? "film.stack" : "photo.stack")
                 .font(OpFont.caption).opTabular().foregroundStyle(OpTheme.muted)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: OpSpace.md) {
@@ -2348,12 +2364,12 @@ private struct ArtifactStripView: View {
                             ArtifactThumbnailView(
                                 runID: runID,
                                 artifact: art,
-                                reserveBeforeRow: hasAnyBefore
+                                reserveBadgeRow: hasAnyBadgeRow
                             )
                         }
                         .buttonStyle(OpPressStyle())
-                        .accessibilityLabel("Open screenshot \(art.name)")
-                        .accessibilityValue(art.has_before == true ? "Comparison available" : "")
+                        .accessibilityLabel(art.isVideo ? "Play video \(art.name)" : (art.isGIF ? "View GIF \(art.name)" : "Open screenshot \(art.name)"))
+                        .accessibilityValue(art.has_before == true ? "Comparison available" : (art.isPlayableMedia ? art.formattedSize : ""))
                     }
                 }
             }
@@ -2401,7 +2417,7 @@ private struct ArtifactThumbnailView: View {
     @Environment(\.pixelLength) private var pixel
     let runID: String
     let artifact: RunArtifact
-    let reserveBeforeRow: Bool
+    let reserveBadgeRow: Bool
     @State private var image: UIImage?
     @State private var failed = false
 
@@ -2409,7 +2425,7 @@ private struct ArtifactThumbnailView: View {
     private static let cardWidth: CGFloat = 195
     private static let imageHeight: CGFloat = 130
 
-    private var cacheKey: String { "\(runID):\(artifact.index)" }
+    private var cacheKey: String { "\(runID):\(artifact.index):thumb" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2421,9 +2437,20 @@ private struct ArtifactThumbnailView: View {
                         .scaledToFit()
                         .frame(width: Self.cardWidth, height: Self.imageHeight)
                 } else if failed {
-                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(OpTheme.muted)
+                    Image(systemName: artifact.isVideo ? "film" : "photo.badge.exclamationmark")
+                        .font(.title3)
+                        .foregroundStyle(OpTheme.muted)
                 } else {
                     ProgressView().tint(OpTheme.mint)
+                }
+                if artifact.isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(OpTheme.ink)
+                        .frame(width: 42, height: 42)
+                        .background(OpTheme.canvasDeep.opacity(0.76), in: Circle())
+                        .overlay(Circle().strokeBorder(OpTheme.ink.opacity(0.28), lineWidth: pixel))
+                        .accessibilityHidden(true)
                 }
             }
             .frame(width: Self.cardWidth, height: Self.imageHeight)
@@ -2439,26 +2466,50 @@ private struct ArtifactThumbnailView: View {
                         .truncationMode(.middle)
                         .foregroundStyle(OpTheme.ink)
                     Spacer(minLength: OpSpace.xs)
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    Image(systemName: artifact.isVideo ? "play.rectangle" : "arrow.up.left.and.arrow.down.right")
                         .font(OpFont.caption)
                         .foregroundStyle(OpTheme.muted)
                         .accessibilityHidden(true)
                 }
 
-                if reserveBeforeRow {
-                    HStack(spacing: OpSpace.xs) {
-                        Image(systemName: "rectangle.split.2x1")
-                            .accessibilityHidden(true)
-                        Text("Before / After")
+                if reserveBadgeRow {
+                    if artifact.isVideo {
+                        HStack(spacing: OpSpace.xs) {
+                            Image(systemName: "film.fill").accessibilityHidden(true)
+                            Text("Video · \(artifact.formattedSize)").opTabular()
+                        }
+                        .font(OpFont.caption.weight(.medium))
+                        .foregroundStyle(OpTheme.sky)
+                        .padding(.horizontal, OpSpace.sm)
+                        .padding(.vertical, OpSpace.xxs)
+                        .background(OpSignal.active.soft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpSignal.active.border, lineWidth: pixel).allowsHitTesting(false))
+                    } else if artifact.isGIF {
+                        HStack(spacing: OpSpace.xs) {
+                            Image(systemName: "sparkles.rectangle.stack").accessibilityHidden(true)
+                            Text("GIF · \(artifact.formattedSize)").opTabular()
+                        }
+                        .font(OpFont.caption.weight(.medium))
+                        .foregroundStyle(OpTheme.amber)
+                        .padding(.horizontal, OpSpace.sm)
+                        .padding(.vertical, OpSpace.xxs)
+                        .background(OpSignal.pending.soft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpSignal.pending.border, lineWidth: pixel).allowsHitTesting(false))
+                    } else {
+                        HStack(spacing: OpSpace.xs) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .accessibilityHidden(true)
+                            Text("Before / After")
+                        }
+                        .font(OpFont.caption.weight(.medium))
+                        .foregroundStyle(OpTheme.mint)
+                        .padding(.horizontal, OpSpace.sm)
+                        .padding(.vertical, OpSpace.xxs)
+                        .background(OpSignal.ready.soft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OpSignal.ready.border, lineWidth: pixel).allowsHitTesting(false))
+                        .opacity(artifact.has_before == true ? 1 : 0)
+                        .accessibilityHidden(artifact.has_before != true)
                     }
-                    .font(OpFont.caption.weight(.medium))
-                    .foregroundStyle(OpTheme.mint)
-                    .padding(.horizontal, OpSpace.sm)
-                    .padding(.vertical, OpSpace.xxs)
-                    .background(OpSignal.ready.soft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(OpSignal.ready.border, lineWidth: pixel).allowsHitTesting(false))
-                    .opacity(artifact.has_before == true ? 1 : 0)
-                    .accessibilityHidden(artifact.has_before != true)
                 }
             }
             .padding(.horizontal, OpSpace.sm)
@@ -2475,7 +2526,12 @@ private struct ArtifactThumbnailView: View {
                 return
             }
             do {
-                let data = try await HubClient.shared.fetchArtifactData(runID: runID, index: artifact.index)
+                let data: Data
+                if artifact.isVideo {
+                    data = try await HubClient.shared.fetchArtifactThumbnailData(runID: runID, index: artifact.index)
+                } else {
+                    data = try await HubClient.shared.fetchArtifactData(runID: runID, index: artifact.index)
+                }
                 if let ui = UIImage(data: data) {
                     ArtifactImageCache.shared.store(ui, for: cacheKey)
                     image = ui
@@ -2496,6 +2552,7 @@ private struct ArtifactLightboxView: View {
     let onSendAnnotation: ((_ prompt: String, _ imageBase64: String, _ annotations: [AnnotationPin]) async throws -> Void)?
     @State private var currentIndex: Int
     @State private var images: [Int: UIImage] = [:]
+    @State private var fileURLs: [Int: URL] = [:]
     @State private var zoomedPage: Int?
     @State private var showAnnotate = false
     @State private var showBeforeAfter = false
@@ -2521,7 +2578,7 @@ private struct ArtifactLightboxView: View {
             mediaControls
             OpDivider(color: OpTheme.hairlineStrong)
 
-            if showBeforeAfter, activeArtifact?.has_before == true {
+            if showBeforeAfter, activeArtifact?.has_before == true, activeArtifact?.isPlayableMedia != true {
                 BeforeAfterCompareView(
                     runId: runID,
                     artifactIndex: currentIndex,
@@ -2531,19 +2588,35 @@ private struct ArtifactLightboxView: View {
             } else {
                 TabView(selection: $currentIndex) {
                     ForEach(artifacts) { art in
-                        ZoomableArtifactPage(
-                            runID: runID,
-                            artifact: art,
-                            loadedImage: images[art.index],
-                            onLoaded: { img in images[art.index] = img },
-                            onZoomChanged: { isZoomed in
-                                if isZoomed {
-                                    zoomedPage = art.index
-                                } else if zoomedPage == art.index {
-                                    zoomedPage = nil
-                                }
+                        Group {
+                            if art.isVideo {
+                                VideoArtifactPage(
+                                    runID: runID,
+                                    artifact: art,
+                                    onLoaded: { url in fileURLs[art.index] = url }
+                                )
+                            } else if art.isGIF {
+                                AnimatedGIFArtifactPage(
+                                    runID: runID,
+                                    artifact: art,
+                                    onLoaded: { url in fileURLs[art.index] = url }
+                                )
+                            } else {
+                                ZoomableArtifactPage(
+                                    runID: runID,
+                                    artifact: art,
+                                    loadedImage: images[art.index],
+                                    onLoaded: { img in images[art.index] = img },
+                                    onZoomChanged: { isZoomed in
+                                        if isZoomed {
+                                            zoomedPage = art.index
+                                        } else if zoomedPage == art.index {
+                                            zoomedPage = nil
+                                        }
+                                    }
+                                )
                             }
-                        )
+                        }
                         .tag(art.index)
                     }
                 }
@@ -2553,7 +2626,7 @@ private struct ArtifactLightboxView: View {
         }
         .background(OpTheme.canvasDeep.ignoresSafeArea())
         .onChange(of: currentIndex) { _, _ in
-            if activeArtifact?.has_before != true {
+            if activeArtifact?.has_before != true || activeArtifact?.isPlayableMedia == true {
                 showBeforeAfter = false
             }
         }
@@ -2569,11 +2642,17 @@ private struct ArtifactLightboxView: View {
     }
 
     private var mediaControls: some View {
-        HStack(spacing: OpSpace.xs) {
+        let active = activeArtifact
+        let playable = active?.isPlayableMedia == true
+        return HStack(spacing: OpSpace.xs) {
             VStack(alignment: .leading, spacing: OpSpace.xxs) {
-                Text(activeArtifact?.name ?? "Screenshot").opTelemetry().foregroundStyle(OpTheme.ink).lineLimit(1)
+                Text(active?.name ?? "Media").opTelemetry().foregroundStyle(OpTheme.ink).lineLimit(1)
                 if showBeforeAfter {
                     Text("Drag to compare")
+                } else if let active, active.isVideo {
+                    Text("Video · \(active.formattedSize)").opTabular()
+                } else if let active, active.isGIF {
+                    Text("Animated GIF · \(active.formattedSize)").opTabular()
                 } else if artifacts.count > 1 {
                     let position = (artifacts.firstIndex(where: { $0.index == currentIndex }) ?? 0) + 1
                     Text("\(position) of \(artifacts.count) · Pinch or double-tap to zoom").opTabular()
@@ -2584,7 +2663,7 @@ private struct ArtifactLightboxView: View {
             .font(OpFont.caption).foregroundStyle(OpTheme.muted)
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
-            if activeArtifact?.has_before == true {
+            if !playable && active?.has_before == true {
                 Button {
                     showBeforeAfter.toggle()
                     Haptics.selection()
@@ -2593,7 +2672,7 @@ private struct ArtifactLightboxView: View {
                 }
                 .accessibilityLabel(showBeforeAfter ? "Return to zoom" : "Compare before and after")
             }
-            if images[currentIndex] != nil, onSendAnnotation != nil {
+            if !playable, images[currentIndex] != nil, onSendAnnotation != nil {
                 Button {
                     showAnnotate = true
                     Haptics.tap()
@@ -2602,19 +2681,185 @@ private struct ArtifactLightboxView: View {
                 }
                 .accessibilityLabel("Annotate screenshot")
             }
-            if let img = images[currentIndex] {
-                ShareLink(item: Image(uiImage: img), preview: SharePreview(activeArtifact?.name ?? "Screenshot", image: Image(uiImage: img))) {
+            if playable, let url = fileURLs[currentIndex] {
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Share \(active?.isVideo == true ? "video" : "GIF")")
+            } else if !playable, let img = images[currentIndex] {
+                ShareLink(item: Image(uiImage: img), preview: SharePreview(active?.name ?? "Screenshot", image: Image(uiImage: img))) {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .accessibilityLabel("Share screenshot")
             }
             Button { dismiss() } label: { Image(systemName: "xmark") }
-                .accessibilityLabel("Close screenshot")
+                .accessibilityLabel("Close preview")
         }
         .buttonStyle(OpHairlineButtonStyle())
         .padding(.horizontal, OpSpace.md)
         .padding(.vertical, OpSpace.sm)
         .background(OpTheme.rail)
+    }
+}
+
+private struct VideoArtifactPage: View {
+    let runID: String
+    let artifact: RunArtifact
+    let onLoaded: (URL) -> Void
+
+    @State private var localURL: URL?
+    @State private var player: AVPlayer?
+    @State private var failedMessage: String?
+    @State private var loopObserver: NSObjectProtocol?
+
+    private var isWebM: Bool { artifact.ext.lowercased() == "webm" }
+
+    var body: some View {
+        ZStack {
+            if let player, !isWebM {
+                VideoPlayer(player: player)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let localURL, isWebM {
+                VStack(spacing: OpSpace.md) {
+                    Image(systemName: "film").font(.largeTitle).foregroundStyle(OpTheme.sky)
+                    Text("WebM preview isn't natively supported on iOS.")
+                        .font(OpFont.body)
+                        .foregroundStyle(OpTheme.ink)
+                    ShareLink(item: localURL) {
+                        Label("Save or open video", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(OpPrimaryButtonStyle())
+                }
+                .padding(OpSpace.xl)
+            } else if let failedMessage {
+                Text(failedMessage)
+                    .opTelemetry()
+                    .foregroundStyle(OpTheme.crimson)
+                    .padding(OpSpace.xl)
+            } else {
+                VStack(spacing: OpSpace.sm) {
+                    ProgressView().tint(OpTheme.sky)
+                    Text("Loading \(artifact.formattedSize)…")
+                        .opTelemetry()
+                        .foregroundStyle(OpTheme.muted)
+                }
+            }
+        }
+        .task(id: "\(runID):\(artifact.index):video") {
+            do {
+                let url = try await HubClient.shared.downloadArtifactFile(runID: runID, index: artifact.index, ext: artifact.ext)
+                localURL = url
+                onLoaded(url)
+                guard !isWebM else { return }
+                let item = AVPlayerItem(url: url)
+                let av = AVPlayer(playerItem: item)
+                if let existing = loopObserver {
+                    NotificationCenter.default.removeObserver(existing)
+                }
+                loopObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime,
+                    object: item,
+                    queue: .main
+                ) { _ in
+                    av.seek(to: .zero)
+                    av.play()
+                }
+                player = av
+                av.play()
+            } catch {
+                failedMessage = "Failed to load \(artifact.name): \(error.localizedDescription)"
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            if let obs = loopObserver {
+                NotificationCenter.default.removeObserver(obs)
+                loopObserver = nil
+            }
+        }
+    }
+}
+
+private struct AnimatedGIFArtifactPage: View {
+    let runID: String
+    let artifact: RunArtifact
+    let onLoaded: (URL) -> Void
+
+    @State private var animatedImage: UIImage?
+    @State private var failedMessage: String?
+
+    var body: some View {
+        ZStack {
+            if let animatedImage {
+                AnimatedGIFImageView(image: animatedImage)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(OpSpace.md)
+            } else if let failedMessage {
+                Text(failedMessage)
+                    .opTelemetry()
+                    .foregroundStyle(OpTheme.crimson)
+                    .padding(OpSpace.xl)
+            } else {
+                VStack(spacing: OpSpace.sm) {
+                    ProgressView().tint(OpTheme.amber)
+                    Text("Loading GIF (\(artifact.formattedSize))…")
+                        .opTelemetry()
+                        .foregroundStyle(OpTheme.muted)
+                }
+            }
+        }
+        .task(id: "\(runID):\(artifact.index):gif") {
+            do {
+                let url = try await HubClient.shared.downloadArtifactFile(runID: runID, index: artifact.index, ext: "gif")
+                onLoaded(url)
+                let data = try Data(contentsOf: url)
+                if let gif = Self.decodeAnimatedGIF(data: data) ?? UIImage(data: data) {
+                    animatedImage = gif
+                } else {
+                    failedMessage = "Could not decode GIF \(artifact.name)"
+                }
+            } catch {
+                failedMessage = "Failed to load \(artifact.name): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func decodeAnimatedGIF(data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 1 else { return nil }
+        var frames: [UIImage] = []
+        var totalDuration: Double = 0
+        for i in 0..<count {
+            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
+            let gifProps = props?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+            let delay = (gifProps?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                ?? (gifProps?[kCGImagePropertyGIFDelayTime] as? Double)
+                ?? 0.08
+            totalDuration += max(0.02, delay)
+            frames.append(UIImage(cgImage: cg))
+        }
+        guard !frames.isEmpty else { return nil }
+        return UIImage.animatedImage(with: frames, duration: max(0.1, totalDuration))
+    }
+}
+
+private struct AnimatedGIFImageView: UIViewRepresentable {
+    let image: UIImage
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView(image: image)
+        view.contentMode = .scaleAspectFit
+        view.clipsToBounds = true
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIImageView, context: Context) {
+        if uiView.image !== image {
+            uiView.image = image
+        }
     }
 }
 

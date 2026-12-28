@@ -249,17 +249,66 @@ public actor HubClient {
     }
 
     public func fetchArtifactData(runID: String, index: Int) async throws -> Data {
-        let req = try makeRequest(path: "/api/agents/runs/\(runID)/artifacts/\(index)", timeout: 25)
+        let req = try makeRequest(path: "/api/agents/runs/\(runID)/artifacts/\(index)", timeout: 35)
         do {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else {
-                throw HubError.server(0, "Invalid image response")
+                throw HubError.server(0, "Invalid media response")
             }
             if http.statusCode == 401 { throw HubError.unauthorized }
             if http.statusCode >= 400 {
-                throw HubError.server(http.statusCode, "Image HTTP \(http.statusCode)")
+                throw HubError.server(http.statusCode, "Artifact HTTP \(http.statusCode)")
             }
             return data
+        } catch {
+            throw mapNetworkError(error)
+        }
+    }
+
+    public func fetchArtifactThumbnailData(runID: String, index: Int) async throws -> Data {
+        let req = try makeRequest(path: "/api/agents/runs/\(runID)/artifacts/\(index)/thumbnail", timeout: 25)
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw HubError.server(0, "Invalid thumbnail response")
+            }
+            if http.statusCode == 401 { throw HubError.unauthorized }
+            if http.statusCode >= 400 {
+                throw HubError.server(http.statusCode, "Thumbnail HTTP \(http.statusCode)")
+            }
+            return data
+        } catch {
+            throw mapNetworkError(error)
+        }
+    }
+
+    public func downloadArtifactFile(runID: String, index: Int, ext: String) async throws -> URL {
+        let cleanExt = ext.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        let safeID = runID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("OperatorArtifacts", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let dest = cacheDir.appendingPathComponent("\(safeID)_\(index).\(cleanExt.isEmpty ? "bin" : cleanExt)")
+        if FileManager.default.fileExists(atPath: dest.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+           let size = attrs[.size] as? Int64, size > 0 {
+            return dest
+        }
+        let req = try makeRequest(path: "/api/agents/runs/\(runID)/artifacts/\(index)", timeout: 120)
+        do {
+            let (tmpURL, response) = try await session.download(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw HubError.server(0, "Invalid artifact download")
+            }
+            if http.statusCode == 401 { throw HubError.unauthorized }
+            if http.statusCode >= 400 {
+                throw HubError.server(http.statusCode, "Artifact HTTP \(http.statusCode)")
+            }
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.moveItem(at: tmpURL, to: dest)
+            return dest
         } catch {
             throw mapNetworkError(error)
         }

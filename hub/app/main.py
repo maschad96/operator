@@ -440,15 +440,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Artifact not found")
         ws = Path(run["workspace"]).resolve()
         target = safe_resolve_under([ws], ws / str(item["path"]))
-        if not target.is_file() or target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
-            raise HTTPException(status_code=404, detail="Artifact file missing")
         media_map = {
             ".png": "image/png",
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
             ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".m4v": "video/x-m4v",
+            ".webm": "video/webm",
         }
-        return FileResponse(path=str(target), media_type=media_map.get(target.suffix.lower(), "application/octet-stream"))
+        ext_low = target.suffix.lower()
+        if not target.is_file() or ext_low not in media_map:
+            raise HTTPException(status_code=404, detail="Artifact file missing")
+        return FileResponse(path=str(target), media_type=media_map[ext_low], filename=target.name)
+
+    @app.get("/api/agents/runs/{run_id}/artifacts/{index}/thumbnail")
+    async def get_agent_run_artifact_thumbnail(run_id: str, index: int, _: str = Depends(require_auth)):
+        import os
+        import subprocess
+        from .system import FULL_PATH, resolve_binary
+
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        try:
+            artifacts = json.loads(run.get("artifacts_json") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            artifacts = []
+        item = next((a for a in artifacts if int(a.get("index", -1)) == index), None)
+        if not item:
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        ws = Path(run["workspace"]).resolve()
+        target = safe_resolve_under([ws], ws / str(item["path"]))
+        ext_low = target.suffix.lower()
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact file missing")
+        if ext_low in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            img_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+            return FileResponse(path=str(target), media_type=img_map[ext_low])
+        if ext_low not in {".mp4", ".mov", ".m4v", ".webm"}:
+            raise HTTPException(status_code=404, detail="Unsupported thumbnail format")
+        ffmpeg_bin = resolve_binary("ffmpeg")
+        if not ffmpeg_bin:
+            raise HTTPException(status_code=503, detail="ffmpeg not available for video thumbnail")
+        thumbs_dir = safe_resolve_under([runner.baselines_dir], runner.baselines_dir / "_thumbs")
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(ch for ch in run_id if ch.isalnum() or ch in "-_") or "run"
+        thumb_path = safe_resolve_under([runner.baselines_dir], thumbs_dir / f"{safe_id}_{int(index)}.jpg")
+        if not thumb_path.is_file() or thumb_path.stat().st_mtime < target.stat().st_mtime:
+            env = os.environ.copy()
+            env["PATH"] = FULL_PATH
+            for ss in ("0.2", "0"):
+                res = await asyncio.to_thread(
+                    subprocess.run,
+                    [ffmpeg_bin, "-y", "-ss", ss, "-i", str(target), "-frames:v", "1", "-vf", "scale=720:-2", "-q:v", "4", str(thumb_path)],
+                    env=env,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if res.returncode == 0 and thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                    break
+        if not thumb_path.is_file() or thumb_path.stat().st_size == 0:
+            raise HTTPException(status_code=500, detail="Could not extract video thumbnail")
+        return FileResponse(path=str(thumb_path), media_type="image/jpeg")
 
     @app.get("/api/agents/runs/{run_id}/artifacts/{index}/before")
     async def get_agent_run_artifact_before(run_id: str, index: int, _: str = Depends(require_auth)):

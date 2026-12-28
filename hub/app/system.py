@@ -16,18 +16,47 @@ from .config import Settings
 from .vault import vault_stats
 
 _NVM_BINS = sorted((str(p) for p in (Path.home() / ".nvm" / "versions" / "node").glob("*/bin")), reverse=True)
-FULL_PATH = ":".join(
-    [
-        str(Path.home() / ".local" / "bin"),
-        *_NVM_BINS,
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ]
-)
+_BASE_PATH_ENTRIES = [
+    str(Path.home() / ".local" / "bin"),
+    str(Path.home() / ".nvm" / "versions" / "node" / "v20.20.1" / "bin"),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+]
+
+
+def _discover_full_path() -> str:
+    """Merge curated tool paths with the user's real login shell PATH (deduped, preserving order)."""
+    entries: list[str] = list(_BASE_PATH_ENTRIES)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        entries.extend(p for p in existing.split(":") if p)
+    try:
+        res = subprocess.run(
+            ["/bin/zsh", "-lc", 'printf %s "$PATH"'],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            entries.extend(p for p in res.stdout.strip().split(":") if p)
+    except (subprocess.SubprocessError, OSError):
+        pass
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in entries:
+        if p and p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return ":".join(deduped)
+
+
+FULL_PATH = _discover_full_path()
 
 _AGENT_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 

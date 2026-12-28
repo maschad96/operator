@@ -9,6 +9,9 @@ struct CommandView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isVoiceCommandSession = false
     @State private var playbookScrollEdges = PlaybookScrollEdges(left: false, right: true)
+    @State private var isNearBottom = true
+    @State private var isUserDragging = false
+    @State private var lastAutoScrollTime: Date = .distantPast
     @AppStorage("operator.voiceAutoSpeak") private var autoSpeakVoiceReplies = true
     @FocusState private var composerFocused: Bool
 
@@ -93,9 +96,54 @@ struct CommandView: View {
                 .padding(.horizontal, OpSpace.lg)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: store.messages.last?.content) { _, _ in
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                let distance = geo.contentSize.height + geo.contentInsets.bottom - geo.contentOffset.y - geo.containerSize.height
+                return distance <= 90
+            } action: { _, nearBottom in
+                if isNearBottom != nearBottom {
+                    isNearBottom = nearBottom
+                }
+            }
+            .onScrollPhaseChange { _, newPhase in
+                let dragging = (newPhase == .interacting || newPhase == .decelerating)
+                if isUserDragging != dragging {
+                    isUserDragging = dragging
+                }
+            }
+            .onChange(of: store.messages.count) { _, _ in
+                isNearBottom = true
+                lastAutoScrollTime = Date()
                 withAnimation(reduceMotion ? nil : OpMotion.press) {
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+            }
+            .onChange(of: store.messages.last?.content) { _, _ in
+                guard store.isStreaming, isNearBottom, !isUserDragging else { return }
+                let now = Date()
+                guard now.timeIntervalSince(lastAutoScrollTime) >= 0.16 else { return }
+                lastAutoScrollTime = now
+                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            }
+            .overlay(alignment: .bottom) {
+                if store.isStreaming && !isNearBottom {
+                    Button {
+                        isNearBottom = true
+                        isUserDragging = false
+                        lastAutoScrollTime = Date()
+                        withAnimation(reduceMotion ? nil : OpMotion.press) {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    } label: {
+                        Label("Latest", systemImage: "arrow.down")
+                            .font(OpFont.caption.weight(.semibold))
+                            .foregroundStyle(OpTheme.canvas)
+                            .padding(.horizontal, OpSpace.md)
+                            .padding(.vertical, OpSpace.xs)
+                            .background(OpTheme.mint, in: Capsule())
+                    }
+                    .buttonStyle(OpPressStyle())
+                    .padding(.bottom, OpSpace.sm)
+                    .accessibilityLabel("Jump to latest output")
                 }
             }
         }
@@ -1148,12 +1196,19 @@ private struct MessageBubbleView: View {
                     ForEach(blocks.indices, id: \.self) { index in
                         switch blocks[index] {
                         case .prose(let text):
-                            let markdown = try? AttributedString(markdown: text,
-                                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-                            Text(markdown ?? AttributedString(text))
-                                .font(OpFont.body)
-                                .lineSpacing(OpSpace.xs)
-                                .padding(.horizontal, OpSpace.lg)
+                            if isStreaming {
+                                Text(verbatim: text)
+                                    .font(OpFont.body)
+                                    .lineSpacing(OpSpace.xs)
+                                    .padding(.horizontal, OpSpace.lg)
+                            } else {
+                                let markdown = try? AttributedString(markdown: text,
+                                    options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+                                Text(markdown ?? AttributedString(text))
+                                    .font(OpFont.body)
+                                    .lineSpacing(OpSpace.xs)
+                                    .padding(.horizontal, OpSpace.lg)
+                            }
                         case .code(let code):
                             ScrollView(.horizontal) {
                                 Text(verbatim: code)

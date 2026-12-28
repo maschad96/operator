@@ -29,18 +29,32 @@ SAFETY_PREAMBLE = (
     "2. Do NOT run destructive commands (rm -rf outside task temp files, git push --force, DB drops, billing/deploy mutations) without explicit confirmation.\n"
     "3. Never expose secrets, API keys, or bearer tokens in replies.\n"
     "4. Keep the final answer crisp, concrete, and formatted for fast mobile reading.\n"
-    "5. If you make visual/UI/TUI/chart changes in execute mode, capture and save a clean preview screenshot (.png/.jpg/.webp) for EVERY distinct visual feature, screen, modal, or state you built or changed (not just one summary shot) inside the workspace (e.g. docs/images/ or previews/), and list all relative paths in your reply.\n"
+    "5. If you make visual/UI/TUI/chart changes OR generate any video/GIF (including via Higgsfield MCP/CLI, ffmpeg, Remotion, or screen recording) in execute mode, save/download every finished image (.png/.jpg/.jpeg/.webp), GIF (.gif), or video (.mp4/.mov/.m4v/.webm) inside the workspace (e.g. docs/images/, previews/, or renders/), and list all relative paths in your reply.\n"
     "6. When committing changes, use short lowercase Conventional Commits (e.g. feat: ..., fix: ..., chore: ..., refactor: ..., docs: ...). Never amend or force-push unless explicitly asked.\n"
     "---\n\n"
 )
 
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+_STATIC_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+_IMAGE_EXTS = _STATIC_IMAGE_EXTS | {".gif"}
+_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
+_MEDIA_EXTS = _IMAGE_EXTS | _VIDEO_EXTS
 _SKIP_IMG_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", ".next", "Pods"}
 _SKIP_BASELINE_DIRS = _SKIP_IMG_DIRS | {"build", "DerivedData", "Assets.xcassets"}
-_IMG_REF_RE = re.compile(r"([A-Za-z0-9_./-]+\.(?:png|jpg|jpeg|webp))", re.IGNORECASE)
+_IMG_REF_RE = re.compile(r"([A-Za-z0-9_./-]+\.(?:png|jpg|jpeg|webp|gif|mp4|mov|m4v|webm))", re.IGNORECASE)
+_MAX_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_VIDEO_BYTES = 150 * 1024 * 1024
 _MAX_ANNOTATION_BYTES = 8 * 1024 * 1024
 _MAX_BASELINE_FILES = 20
 _MAX_BASELINE_FILE_BYTES = 5 * 1024 * 1024
+
+
+def artifact_kind_for_ext(ext: str) -> str:
+    low = ext.lower()
+    if low in _VIDEO_EXTS:
+        return "video"
+    if low == ".gif":
+        return "gif"
+    return "image"
 
 _RISKY_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("push", "Git Push / Force Push", re.compile(r"\bgit\s+push\b|\bforce[\s-]push\b|\bgh\s+pr\s+merge\b", re.IGNORECASE)),
@@ -88,7 +102,7 @@ def capture_preview_baselines(workspace: Path) -> dict[str, bytes]:
                 dirs[:] = []
             for fname in sorted(files):
                 p = Path(root) / fname
-                if p.suffix.lower() not in _IMAGE_EXTS:
+                if p.suffix.lower() not in _STATIC_IMAGE_EXTS:
                     continue
                 rel = p.relative_to(ws_resolved)
                 if not _is_preview_baseline_path(rel):
@@ -199,11 +213,13 @@ def snapshot_workspace_images(workspace: Path) -> dict[str, float]:
                 dirs[:] = []
             for fname in files:
                 p = Path(root) / fname
-                if p.suffix.lower() not in _IMAGE_EXTS:
+                ext = p.suffix.lower()
+                if ext not in _MEDIA_EXTS:
                     continue
+                max_bytes = _MAX_VIDEO_BYTES if ext in _VIDEO_EXTS else _MAX_IMAGE_BYTES
                 try:
                     st = p.stat()
-                    if 0 < st.st_size <= 15 * 1024 * 1024:
+                    if 0 < st.st_size <= max_bytes:
                         snap[str(p.resolve())] = st.st_mtime
                 except OSError:
                     continue
@@ -236,7 +252,7 @@ def collect_run_artifacts(
         candidate = (ws_resolved / raw).resolve()
         if not candidate.is_relative_to(ws_resolved):
             continue
-        if candidate.is_file() and candidate.suffix.lower() in _IMAGE_EXTS:
+        if candidate.is_file() and candidate.suffix.lower() in _MEDIA_EXTS:
             key = str(candidate)
             if key not in seen:
                 seen.add(key)
@@ -283,18 +299,22 @@ def collect_run_artifacts(
     for idx, p in enumerate(chosen[:limit]):
         try:
             st = p.stat()
-            if st.st_size <= 0 or st.st_size > 15 * 1024 * 1024:
+            ext_low = p.suffix.lower()
+            max_bytes = _MAX_VIDEO_BYTES if ext_low in _VIDEO_EXTS else _MAX_IMAGE_BYTES
+            if st.st_size <= 0 or st.st_size > max_bytes:
                 continue
             rel = str(p.relative_to(ws_resolved))
+            kind = artifact_kind_for_ext(ext_low)
             item: dict[str, Any] = {
                 "index": idx,
                 "name": p.name,
                 "path": rel,
                 "size_bytes": int(st.st_size),
-                "ext": p.suffix.lower().lstrip("."),
+                "ext": ext_low.lstrip("."),
+                "kind": kind,
             }
 
-            if run_id and baselines_dir:
+            if run_id and baselines_dir and ext_low in _STATIC_IMAGE_EXTS:
                 p_key = str(p.resolve())
                 before_bytes: bytes | None = None
                 before_run_id: str | None = None
@@ -365,6 +385,74 @@ def normalize_effort(effort: str | None) -> str:
     return val if val in VALID_EFFORTS else "medium"
 
 
+def _codex_mcp_server_names() -> dict[str, str | None]:
+    """Read enabled [mcp_servers.<name>] entries and optional bearer_token_env_var from ~/.codex/config.toml."""
+    cfg_path = Path.home() / ".codex" / "config.toml"
+    if not cfg_path.is_file():
+        return {}
+    servers: dict[str, str | None] = {}
+    current: str | None = None
+    enabled = True
+    bearer_env: str | None = None
+
+    def _flush() -> None:
+        if current and enabled:
+            servers[current] = bearer_env
+
+    try:
+        for raw in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                _flush()
+                section = line[1:-1].strip()
+                m = re.fullmatch(r'mcp_servers\.([A-Za-z0-9_-]+|"(?:[^"]+)")', section)
+                if m:
+                    current = m.group(1).strip('"')
+                    enabled = True
+                    bearer_env = None
+                else:
+                    current = None
+                continue
+            if current is None or "=" not in line:
+                continue
+            k, v = [p.strip() for p in line.split("=", 1)]
+            if k == "enabled":
+                enabled = v.lower() != "false"
+            elif k == "bearer_token_env_var":
+                bearer_env = v.strip().strip('"').strip("'") or None
+        _flush()
+    except OSError:
+        return {}
+    return servers
+
+
+def _codex_required_mcp_args(prompt: str, env: dict[str, str] | None = None) -> list[str]:
+    """Ensure codex exec waits for requested/mentioned MCP servers instead of omitting them after ~2s."""
+    configured = _codex_mcp_server_names()
+    if not configured:
+        return []
+    low = (prompt or "").lower()
+    wants_all = bool(re.search(r"\bmcp\b", low))
+    source_env = env if env is not None else os.environ
+    keyword_map: dict[str, tuple[str, ...]] = {
+        "higgsfield": ("higgsfield", "seedance", "nano banana", "soul cinema", "kling", "virality predictor"),
+        "tinyfish": ("tinyfish", "deep research", "browse", "scrape", "dataset"),
+        "cua-driver": ("cua-driver", "cua", "computer use", "click", "desktop"),
+    }
+    args: list[str] = []
+    for name, bearer_env in configured.items():
+        if name in ("node_repl", "cua_repl"):
+            continue
+        if bearer_env and not source_env.get(bearer_env):
+            continue
+        hints = keyword_map.get(name, (name.lower(),))
+        if wants_all or any(h in low for h in hints):
+            args.extend(["-c", f"mcp_servers.{name}.required=true"])
+    return args
+
+
 def build_agent_command(
     agent: str,
     binary: str,
@@ -373,6 +461,7 @@ def build_agent_command(
     prompt: str,
     resume_session_id: str | None = None,
     effort: str = "medium",
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     safe_mode = "execute" if mode == "execute" else "plan"
     safe_effort = normalize_effort(effort)
@@ -413,6 +502,7 @@ def build_agent_command(
             "sandbox_workspace_write.network_access=true",
         )
         git_dirs = resolve_git_dirs(workspace) if is_git else []
+        mcp_required_args = _codex_required_mcp_args(prompt, env=env)
         if resume_session_id:
             if safe_mode == "execute":
                 resume_mode_args = [
@@ -426,6 +516,7 @@ def build_agent_command(
                 "exec",
                 "resume",
                 *resume_mode_args,
+                *mcp_required_args,
                 "-c",
                 'approval_policy="never"',
                 "-c",
@@ -455,6 +546,7 @@ def build_agent_command(
             "-C",
             str(workspace),
             *mode_args,
+            *mcp_required_args,
             "-c",
             'approval_policy="never"',
             "-c",
@@ -486,7 +578,7 @@ def build_agent_command(
         return cmd
     if agent == "gemini":
         gem_mode = "auto_edit" if safe_mode == "execute" else "plan"
-        return [
+        cmd = [
             binary,
             "-p",
             full_prompt,
@@ -494,6 +586,10 @@ def build_agent_command(
             "--approval-mode",
             gem_mode,
         ]
+        skills_dir = Path.home() / ".agents" / "skills"
+        if skills_dir.is_dir():
+            cmd.extend(["--include-directories", str(skills_dir)])
+        return cmd
     raise ValueError(f"Unsupported agent: {agent}")
 
 
@@ -534,7 +630,26 @@ def _read_env_file(path: Path) -> dict[str, str]:
 
 
 def _hydrate_shell_env(env: dict[str, str], agent: str) -> None:
-    """Resolve auth env vars (like GEMINI_API_KEY) dynamically for LaunchAgent subprocesses."""
+    """Resolve auth env vars (like GEMINI_API_KEY, TINYFISH_API_KEY) dynamically for LaunchAgent subprocesses."""
+    if agent in ("codex", "gemini", "claude") and not env.get("TINYFISH_API_KEY"):
+        cached_tf = _AGENT_ENV_CACHE.get("TINYFISH_API_KEY")
+        if cached_tf:
+            env["TINYFISH_API_KEY"] = cached_tf
+        else:
+            try:
+                res = subprocess.run(
+                    ["/bin/zsh", "-lc", 'printf %s "${TINYFISH_API_KEY:-}"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                val = res.stdout.strip()
+                if res.returncode == 0 and val:
+                    _AGENT_ENV_CACHE["TINYFISH_API_KEY"] = val
+                    env["TINYFISH_API_KEY"] = val
+            except (subprocess.SubprocessError, OSError):
+                pass
     if agent != "gemini":
         return
     if env.get("GEMINI_API_KEY") or env.get("GOOGLE_GENAI_USE_VERTEXAI") or env.get("GOOGLE_GENAI_USE_GCA"):
@@ -592,7 +707,7 @@ def parse_stream_line(agent: str, raw_line: str) -> tuple[str | None, str, str |
                 item = obj.get("item") or {}
                 itype = str(item.get("type") or "")
                 if itype == "command_execution":
-                    cmd_s = str(item.get("command") or "")[:120]
+                    cmd_s = str(item.get("command") or "")[:240]
                     return "status", f"-> cmd: {cmd_s}", session_id
                 return None, "", session_id
             if ev == "item.completed":
@@ -609,9 +724,13 @@ def parse_stream_line(agent: str, raw_line: str) -> tuple[str | None, str, str |
                         return "status", f"-> edit: {paths}", session_id
                 elif itype == "command_execution":
                     exit_c = item.get("exit_code")
-                    cmd_s = str(item.get("command") or "")[:100]
+                    cmd_s = str(item.get("command") or "")[:300]
                     if exit_c not in (None, 0):
-                        return "stderr", f"cmd failed ({exit_c}): {cmd_s}", session_id
+                        agg = str(item.get("aggregated_output") or "").strip()
+                        tail_lines = [ln.strip() for ln in agg.splitlines() if ln.strip()][-3:]
+                        detail = " | ".join(tail_lines)[:300] if tail_lines else ""
+                        msg = f"cmd failed ({exit_c}): {cmd_s}" + (f"\n  {detail}" if detail else "")
+                        return "stderr", msg, session_id
                 return None, "", session_id
             if ev in ("turn.failed", "error"):
                 err = obj.get("error") or {}
@@ -1017,6 +1136,8 @@ class AgentRunner:
             review_of_run_id=review_of_run_id,
             handoff_from_run_id=handoff_from_run_id,
         )
+        probe_env = os.environ.copy()
+        _hydrate_shell_env(probe_env, agent)
         cmd = build_agent_command(
             agent,
             binary,
@@ -1025,6 +1146,7 @@ class AgentRunner:
             effective_prompt,
             resume_session_id=resume_session_id,
             effort=safe_effort,
+            env=probe_env,
         )
         task = asyncio.create_task(
             self._execute(
